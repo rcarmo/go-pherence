@@ -54,6 +54,11 @@ func GemvRowsBF16(out []float32, x []float32, w []uint16, rows, cols int) bool {
 	}
 	x = x[:cols]
 	row := 0
+	for ; row+8 <= rows; row += 8 {
+		if !gemvRowsBF16x8(out[row:row+8], w[row*cols:(row+8)*cols], x, cols) {
+			break
+		}
+	}
 	for ; row+4 <= rows; row += 4 {
 		d0, d1, d2, d3 := bf16DotF32x4(w[row*cols:(row+4)*cols], x, cols)
 		out[row+0] = d0
