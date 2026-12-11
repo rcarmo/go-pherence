@@ -93,6 +93,9 @@ func (g *mt19937) uniform() float32 {
 		g.s[i] ^= 0x9908b0df
 	}
 	g.idx = (i + 1) % 624
+	// Temper the twisted state value, not the pre-twist mix (the reference
+	// rebinds y to g->s[i] before tempering).
+	y = g.s[i]
 	y ^= y >> 11
 	y ^= (y << 7) & 0x9d2c5680
 	y ^= (y << 15) & 0xefc60000

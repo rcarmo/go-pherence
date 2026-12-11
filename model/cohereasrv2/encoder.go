@@ -527,6 +527,11 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, scores []flo
 
 // sgemmNT computes c[m,n] = alpha * a[m,k] @ b[n,k]^T with row strides.
 func sgemmNT(c, a, b []float32, m, n, k int, alpha float32, lda, ldb, ldc int, aOff, bOff int) {
+	// The reference GEMM overwrites its output (beta=0), but simd.SgemmNTTo
+	// accumulates into c (the arm64 kernel VFMLAs onto the loaded C tile). Our
+	// callers reuse their destination buffers (attention scores across heads,
+	// logits across decode steps), so zero it first or results pile up.
+	clear(c[:m*ldc])
 	aEnd := aOff + (m-1)*lda + k
 	bEnd := bOff + (n-1)*ldb + k
 	if simd.SgemmNTTo(c[:m*ldc], a[aOff:aEnd], b[bOff:bEnd], m, n, k, alpha, lda, ldb, ldc) {
