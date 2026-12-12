@@ -42,10 +42,18 @@ type Model struct {
 	enc     []encLayer
 	encNorm []float32
 	bridge  []float32 // [DecHidden,EncHidden]
+	bridgeP []float32 // prepacked bridge panels (nil when unpacked)
 
 	emb     []float32 // [VocabSize,DecHidden] (tied LM head)
 	decNorm []float32
 	dec     []decLayer
+	// ropeEnc/ropeDec hold precomputed cos/sin rotary tables (see
+	// buildRoPETable) so attention head-norm never recomputes pow/cos/sin
+	// per element. Encoder positions stay below 512 (35 s audio caps the
+	// subsampled step count at 438); decoder positions below 1024
+	// (prompt 6 + MaxNewLimit 512).
+	ropeEnc []float32
+	ropeDec []float32
 
 	timing *timingWeights // non-nil only for timed loads
 }
@@ -59,6 +67,9 @@ type preEncodeWeights struct {
 	conv6W, conv6B []float32
 	outW           []float32 // [EncHidden,4096]
 	outB           []float32 // [EncHidden]
+	// outP/conv3P/conv6P hold prepacked panels (see encFF).
+	outP           []float32
+	conv3P, conv6P []float32
 }
 
 type encFF struct {
@@ -66,6 +77,9 @@ type encFF struct {
 	gateW, gateB []float32 // [EncInter,EncHidden], [EncInter]
 	upW, upB     []float32
 	downW, downB []float32 // [EncHidden,EncInter], [EncHidden]
+	// gateP/upP/downP hold prepacked 16-column panels for the packed
+	// parallel GEMM (nil when unpacked or SIMD-less).
+	gateP, upP, downP []float32
 }
 
 type encAttn struct {
@@ -73,6 +87,8 @@ type encAttn struct {
 	qW, kW, vW []float32 // [EncHidden,EncHidden] (no bias)
 	qN, kN     []float32 // [EncHeadDim]
 	outW, outB []float32
+	// qP/kP/vP/outP hold prepacked panels (see encFF).
+	qP, kP, vP, outP []float32
 }
 
 type encLayer struct {
@@ -87,6 +103,8 @@ type encLayer struct {
 	dwB  []float32 // [EncHidden]
 	pw2W []float32 // [EncHidden,EncHidden]
 	pw2B []float32
+	// pw1P/pw2P hold prepacked panels (see encFF).
+	pw1P, pw2P []float32
 }
 
 type decLayer struct {
@@ -102,9 +120,12 @@ type decLayer struct {
 	crossQW   []float32 // [DecHidden,DecHidden]
 	crossKW   []float32 // [DecHidden,DecHidden]
 	crossVW   []float32
-	crossQN   []float32 // [128]
-	crossKN   []float32
-	crossOW   []float32
+	// crossKP/crossVP hold prepacked panels; these weights run at
+	// batch=steps during the encoder pass (see pack.go).
+	crossKP, crossVP []float32
+	crossQN          []float32 // [128]
+	crossKN          []float32
+	crossOW          []float32
 
 	ffnNorm []float32
 	gateW   []float32 // [DecInter,DecHidden]
@@ -117,6 +138,7 @@ type timingBlock struct {
 	convW        []float32 // [WordWidth,WordWidth*5]
 	convB        []float32 // [WordWidth]
 	pwW, pwB     []float32 // [WordWidth,WordWidth], [WordWidth]
+	convP, pwP   []float32 // prepacked panels (see encFF)
 }
 
 type timingWeights struct {
@@ -124,11 +146,15 @@ type timingWeights struct {
 	ctcBias []float32 // [BlankID+1]
 	encW    []float32 // [WordWidth,EncHidden]
 	melW    []float32 // [WordWidth,MelBands*5]
-	sub     []float32 // [8*WordWidth] (sub + enc_proj.bias + mel_proj.bias folded)
-	blocks  [4]timingBlock
-	classW  []float32 // [2,WordWidth]
-	classB  []float32 // [2]
-	bpe     *alignBPE
+	// ctcP/encWP/melP hold prepacked panels (see encFF).
+	ctcP   []float32
+	encWP  []float32
+	melP   []float32
+	sub    []float32 // [8*WordWidth] (sub + enc_proj.bias + mel_proj.bias folded)
+	blocks [4]timingBlock
+	classW []float32 // [2,WordWidth]
+	classB []float32 // [2]
+	bpe    *alignBPE
 }
 
 // Load opens the pinned checkpoint directory, widens every BF16 tensor to F32
@@ -190,6 +216,11 @@ func Load(modelDir string, timed bool) (*Model, error) {
 		}
 		m.timing = tw
 	}
+	if err := packExecutionWeights(m); err != nil {
+		return fail(err)
+	}
+	m.ropeEnc = buildRoPETable(512, EncHeadDim)
+	m.ropeDec = buildRoPETable(1024, 128)
 	return m, nil
 }
 

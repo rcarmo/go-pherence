@@ -23,6 +23,10 @@ type encoderScratch struct {
 	val    []float32
 	att    []float32 // [rows][8*dim]
 	scores []float32 // [rows*keys] per head
+	// siluScratch backs the exp(-x) temporary in SiLUMulExpTo.
+	siluScratch []float32
+	// ropeT points at the model's encoder rotary table (nil disables RoPE).
+	ropeT []float32
 }
 
 func (sc *encoderScratch) ensure(frames, t int) {
@@ -50,6 +54,7 @@ func (sc *encoderScratch) ensure(frames, t int) {
 	} else {
 		sc.scores = sc.scores[:t*t]
 	}
+	need(&sc.siluScratch, t*EncInter)
 }
 
 // encodeTaps carries the auxiliary-head inputs captured during the encoder
@@ -94,6 +99,7 @@ func (m *Model) encodeAudio(mel []float32, frames int, taps *encodeTaps) (*sessi
 	}
 	sc := &encoderScratch{}
 	sc.ensure(frames, t)
+	sc.ropeT = m.ropeEnc
 	steps := m.subsample(mel, frames, sc)
 	if taps != nil {
 		taps.steps = steps
@@ -132,7 +138,7 @@ func (m *Model) encodeAudio(mel []float32, frames int, taps *encodeTaps) (*sessi
 		taps.lastPostNorm = make([]float32, steps*EncHidden)
 		copy(taps.lastPostNorm, sc.z[:steps*EncHidden])
 	}
-	gemmRows(s.projected, sc.z[:steps*EncHidden], m.bridge, steps, DecHidden, EncHidden)
+	gemmRowsP(s.projected, sc.z[:steps*EncHidden], m.bridge, m.bridgeP, steps, DecHidden, EncHidden)
 	// Cross-attention keys and values do not change during generation.
 	s.audioKey = make([][]float32, len(m.dec))
 	s.audioVal = make([][]float32, len(m.dec))
@@ -140,9 +146,9 @@ func (m *Model) encodeAudio(mel []float32, frames int, taps *encodeTaps) (*sessi
 		l := &m.dec[i]
 		ak := make([]float32, steps*DecHidden)
 		av := make([]float32, steps*DecHidden)
-		gemmRows(ak, s.projected, l.crossKW, steps, DecHidden, DecHidden)
-		gemmRows(av, s.projected, l.crossVW, steps, DecHidden, DecHidden)
-		headNormRows(ak, l.crossKN, steps, 128, 8, 0, false)
+		gemmRowsP(ak, s.projected, l.crossKW, l.crossKP, steps, DecHidden, DecHidden)
+		gemmRowsP(av, s.projected, l.crossVW, l.crossVP, steps, DecHidden, DecHidden)
+		headNormRows(ak, l.crossKN, steps, 128, 8, 0, nil)
 		s.audioKey[i], s.audioVal[i] = ak, av
 	}
 	return s, nil
@@ -154,7 +160,7 @@ func (m *Model) captureCTC(x []float32, t int, taps *encodeTaps) error {
 		return fmt.Errorf("cohereasrv2: timing heads requested but not loaded")
 	}
 	out := make([]float32, t*(BlankID+1))
-	gemmRows(out, x[:t*EncHidden], m.timing.ctcW, t, BlankID+1, EncHidden)
+	gemmRowsP(out, x[:t*EncHidden], m.timing.ctcW, m.timing.ctcP, t, BlankID+1, EncHidden)
 	for i := 0; i < t; i++ {
 		row := out[i*(BlankID+1) : (i+1)*(BlankID+1)]
 		for j := range row {
@@ -173,11 +179,11 @@ func (m *Model) captureBoundary(mel []float32, frames int, x []float32, t int, t
 		return
 	}
 	z := make([]float32, t*WordWidth)
-	gemmRows(z, x[:t*EncHidden], tw.encW, t, WordWidth, EncHidden)
+	gemmRowsP(z, x[:t*EncHidden], tw.encW, tw.encWP, t, WordWidth, EncHidden)
 
 	sub := windowRows(mel, frames, MelBands, 1)
 	hidden := make([]float32, frames*WordWidth)
-	gemmRows(hidden, sub, tw.melW, frames, WordWidth, MelBands*5)
+	gemmRowsP(hidden, sub, tw.melW, tw.melP, frames, WordWidth, MelBands*5)
 	for i := range hidden {
 		hidden[i] += z[(i/2048)*WordWidth+i%WordWidth] + tw.sub[i%2048]
 	}
@@ -186,12 +192,12 @@ func (m *Model) captureBoundary(mel []float32, frames int, x []float32, t int, t
 	for bi := 0; bi < 4; bi++ {
 		groupNormRows(u, hidden, tw.blocks[bi].normW, tw.blocks[bi].normB, frames*WordWidth, WordWidth)
 		sub := windowRows(u, frames, WordWidth, 1<<uint(bi))
-		gemmRows(v, sub, tw.blocks[bi].convW, frames, WordWidth, WordWidth*5)
+		gemmRowsP(v, sub, tw.blocks[bi].convW, tw.blocks[bi].convP, frames, WordWidth, WordWidth*5)
 		for i := range v {
 			v[i] += tw.blocks[bi].convB[i%WordWidth]
 			v[i] = geluF32(v[i])
 		}
-		gemmRows(u, v, tw.blocks[bi].pwW, frames, WordWidth, WordWidth)
+		gemmRowsP(u, v, tw.blocks[bi].pwW, tw.blocks[bi].pwP, frames, WordWidth, WordWidth)
 		for i := range hidden {
 			hidden[i] += u[i] + tw.blocks[bi].pwB[i%WordWidth]
 		}
@@ -229,14 +235,14 @@ func (m *Model) subsample(mel []float32, frames int, sc *encoderScratch) int {
 		}
 		conv2d(dst, src, t, freq, r, kern, bias)
 		if step > 0 {
-			var pwW, pwB []float32
+			var pwW, pwB, pwP []float32
 			if step == 1 {
-				pwW, pwB = m.pre.conv3W, m.pre.conv3B
+				pwW, pwB, pwP = m.pre.conv3W, m.pre.conv3B, m.pre.conv3P
 			} else {
-				pwW, pwB = m.pre.conv6W, m.pre.conv6B
+				pwW, pwB, pwP = m.pre.conv6W, m.pre.conv6B, m.pre.conv6P
 			}
 			rows := ((t + 1) / 2) * (freq / 2)
-			pointwise(sc.sub1[:rows*256], dst[:rows*256], rows, 256, pwW, pwB, true)
+			pointwise(sc.sub1[:rows*256], dst[:rows*256], rows, 256, pwW, pwB, pwP, true)
 		}
 		t = (t + 1) / 2
 		freq /= 2
@@ -247,7 +253,7 @@ func (m *Model) subsample(mel []float32, frames int, sc *encoderScratch) int {
 	for i := 0; i < t*4096; i++ {
 		tr[i] = sc.sub1[(i/4096)*4096+(i%16)*256+(i/16)%256]
 	}
-	gemmRows(x, tr, m.pre.outW, t, EncHidden, 4096)
+	gemmRowsP(x, tr, m.pre.outW, m.pre.outP, t, EncHidden, 4096)
 	for i := 0; i < t*EncHidden; i++ {
 		x[i] += m.pre.outB[i%EncHidden]
 	}
@@ -293,9 +299,10 @@ func conv2d(dst, src []float32, tIn, freqIn, r int, kern, bias []float32) {
 }
 
 // pointwise applies a 1×1 conv (matrix [outC][inC]) with bias and optional
-// SiLU on time-major [t][channels] rows.
-func pointwise(dst, src []float32, t, channels int, kern, bias []float32, act bool) {
-	gemmRows(dst[:t*channels], src[:t*channels], kern, t, channels, channels)
+// SiLU on time-major [t][channels] rows. packed carries the prepacked panels
+// for kern (may be nil).
+func pointwise(dst, src []float32, t, channels int, kern, bias, packed []float32, act bool) {
+	gemmRowsP(dst[:t*channels], src[:t*channels], kern, packed, t, channels, channels)
 	if act {
 		for i := 0; i < t*channels; i++ {
 			dst[i] = siluF32(dst[i] + bias[i%channels])
@@ -311,38 +318,38 @@ func (l encLayer) run(sc *encoderScratch, t int) {
 	w := EncHidden
 	// FF1
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.ff1.norm, t, w, rmsEps)
-	gemmRows(sc.u[:t*EncInter], sc.z[:t*w], l.ff1.gateW, t, EncInter, w)
-	gemmRows(sc.v[:t*EncInter], sc.z[:t*w], l.ff1.upW, t, EncInter, w)
+	gemmRowsP(sc.u[:t*EncInter], sc.z[:t*w], l.ff1.gateW, l.ff1.gateP, t, EncInter, w)
+	gemmRowsP(sc.v[:t*EncInter], sc.z[:t*w], l.ff1.upW, l.ff1.upP, t, EncInter, w)
 	addBiasInPlace(sc.u[:t*EncInter], l.ff1.gateB)
 	addBiasInPlace(sc.v[:t*EncInter], l.ff1.upB)
-	siluGateInPlace(sc.u[:t*EncInter], sc.v[:t*EncInter], t, EncInter)
-	gemmRows(sc.z[:t*w], sc.u[:t*EncInter], l.ff1.downW, t, w, EncInter)
+	siluGateInPlace(sc.u[:t*EncInter], sc.v[:t*EncInter], sc.siluScratch[:t*EncInter], t, EncInter)
+	gemmRowsP(sc.z[:t*w], sc.u[:t*EncInter], l.ff1.downW, l.ff1.downP, t, w, EncInter)
 	scaleResidualAdd(sc.x[:t*w], sc.z[:t*w], l.ff1.downB, t, w, 0.5)
 	// Self-attention (encoder: 8 heads, no cache, no mask).
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.self.norm, t, w, rmsEps)
-	gemmRows(sc.q[:t*w], sc.z[:t*w], l.self.qW, t, w, w)
-	gemmRows(sc.k[:t*w], sc.z[:t*w], l.self.kW, t, w, w)
-	gemmRows(sc.val[:t*w], sc.z[:t*w], l.self.vW, t, w, w)
-	headNormRows(sc.q[:t*w], l.self.qN, t, EncHeadDim, EncHeads, 0, true)
-	headNormRows(sc.k[:t*w], l.self.kN, t, EncHeadDim, EncHeads, 0, true)
+	gemmRowsP(sc.q[:t*w], sc.z[:t*w], l.self.qW, l.self.qP, t, w, w)
+	gemmRowsP(sc.k[:t*w], sc.z[:t*w], l.self.kW, l.self.kP, t, w, w)
+	gemmRowsP(sc.val[:t*w], sc.z[:t*w], l.self.vW, l.self.vP, t, w, w)
+	headNormRows(sc.q[:t*w], l.self.qN, t, EncHeadDim, EncHeads, 0, sc.ropeT)
+	headNormRows(sc.k[:t*w], l.self.kN, t, EncHeadDim, EncHeads, 0, sc.ropeT)
 	attend(sc.att[:t*w], sc.q[:t*w], sc.k[:t*w], sc.val[:t*w], t, t, EncHeadDim, 8, sc.scores)
-	gemmRows(sc.z[:t*w], sc.att[:t*w], l.self.outW, t, w, w)
+	gemmRowsP(sc.z[:t*w], sc.att[:t*w], l.self.outW, l.self.outP, t, w, w)
 	biasResidualAdd(sc.x[:t*w], sc.z[:t*w], l.self.outB, t, w)
 	// Conv module.
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.normConv, t, w, rmsEps)
-	gemmRows(sc.u[:t*2*w], sc.z[:t*w], l.pw1W, t, 2*w, w)
-	gluInto(sc.v[:t*w], sc.u[:t*2*w], l.pw1B, t, w)
-	depthwiseSilu(sc.u[:t*w], sc.v[:t*w], l.dwW, l.dwB, t, w)
-	gemmRows(sc.z[:t*w], sc.u[:t*w], l.pw2W, t, w, w)
+	gemmRowsP(sc.u[:t*2*w], sc.z[:t*w], l.pw1W, l.pw1P, t, 2*w, w)
+	gluInto(sc.v[:t*w], sc.u[:t*2*w], l.pw1B, sc.siluScratch[:t*w], t, w)
+	depthwiseSilu(sc.u[:t*w], sc.v[:t*w], l.dwW, l.dwB, sc.siluScratch[:t*w], t, w)
+	gemmRowsP(sc.z[:t*w], sc.u[:t*w], l.pw2W, l.pw2P, t, w, w)
 	biasResidualAdd(sc.x[:t*w], sc.z[:t*w], l.pw2B, t, w)
 	// FF2
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.ff2.norm, t, w, rmsEps)
-	gemmRows(sc.u[:t*EncInter], sc.z[:t*w], l.ff2.gateW, t, EncInter, w)
-	gemmRows(sc.v[:t*EncInter], sc.z[:t*w], l.ff2.upW, t, EncInter, w)
+	gemmRowsP(sc.u[:t*EncInter], sc.z[:t*w], l.ff2.gateW, l.ff2.gateP, t, EncInter, w)
+	gemmRowsP(sc.v[:t*EncInter], sc.z[:t*w], l.ff2.upW, l.ff2.upP, t, EncInter, w)
 	addBiasInPlace(sc.u[:t*EncInter], l.ff2.gateB)
 	addBiasInPlace(sc.v[:t*EncInter], l.ff2.upB)
-	siluGateInPlace(sc.u[:t*EncInter], sc.v[:t*EncInter], t, EncInter)
-	gemmRows(sc.z[:t*w], sc.u[:t*EncInter], l.ff2.downW, t, w, EncInter)
+	siluGateInPlace(sc.u[:t*EncInter], sc.v[:t*EncInter], sc.siluScratch[:t*EncInter], t, EncInter)
+	gemmRowsP(sc.z[:t*w], sc.u[:t*EncInter], l.ff2.downW, l.ff2.downP, t, w, EncInter)
 	scaleResidualAdd(sc.x[:t*w], sc.z[:t*w], l.ff2.downB, t, w, 0.5)
 }
 
@@ -371,6 +378,22 @@ func gemmRows(out, x, w []float32, batch, rows, cols int) {
 	}
 }
 
+// gemmRowsP is gemmRows with an optional prepacked panel layout (see
+// pack.go). When p is present and the shape fits the packed parallel kernel,
+// that kernel runs; it accumulates into out (beta=1), so out is cleared first
+// to preserve gemmRows' overwrite semantics. Any rejection falls back to
+// gemmRows, which overwrites every element.
+func gemmRowsP(out, x, w, p []float32, batch, rows, cols int) {
+	if len(p) > 0 && batch >= 64 && rows >= 256 && cols >= 256 && simd.HasSgemmAsm {
+		out = out[:batch*rows]
+		clear(out)
+		if simd.SgemmNTPrepackedParallelTo(out, x[:batch*cols], w, p, batch, rows, cols, 1, cols, cols, rows) {
+			return
+		}
+	}
+	gemmRows(out, x, w, batch, rows, cols)
+}
+
 func scalarGemmRows(out, x, w []float32, batch, rows, cols int) {
 	for b := 0; b < batch; b++ {
 		xr := x[b*cols : (b+1)*cols]
@@ -388,13 +411,30 @@ func scalarGemmRows(out, x, w []float32, batch, rows, cols int) {
 
 func addBiasInPlace(dst []float32, bias []float32) {
 	n := len(bias)
+	if n == 0 {
+		return
+	}
+	// Whole-row tiling (the FFN bias case): one vector add per row. VecAdd is
+	// a plain FADD, so this is bit-identical to the scalar loop below.
+	if len(dst)%n == 0 {
+		for off := 0; off < len(dst); off += n {
+			simd.VecAdd(dst[off:off+n], dst[off:off+n], bias)
+		}
+		return
+	}
 	for i := range dst {
 		dst[i] += bias[i%n]
 	}
 }
 
-// siluGateInPlace computes u = silu(u) * v (SILU_GATE op).
-func siluGateInPlace(u, v []float32, rows, width int) {
+// siluGateInPlace computes u = silu(u) * v (SILU_GATE op). The elementwise
+// form maps onto simd.SiLUMulExpTo, which runs the exp stage through the
+// bounded SIMD kernel; the scalar loop is the fallback.
+func siluGateInPlace(u, v, scratch []float32, rows, width int) {
+	n := rows * width
+	if simd.SiLUMulExpTo(u[:n], u[:n], v[:n], scratch[:n]) {
+		return
+	}
 	for r := 0; r < rows; r++ {
 		ur := u[r*width : (r+1)*width]
 		vr := v[r*width : (r+1)*width]
@@ -428,7 +468,33 @@ func biasResidualAdd(x, u, bias []float32, rows, width int) {
 }
 
 // gluInto computes dst[r,c] = (u[r,2c] + b[c]) * sigmoid(u[r,2c+C] + b[C+c]).
-func gluInto(dst, u, bias []float32, rows, width int) {
+// The sigmoid stage routes exp through the bounded SIMD kernel (scratch holds
+// exp(-(gate+bias))); the division finish and the scalar fallback below match
+// the rounding shape of simd.SiLUMulExpTo. dst is only written once the exp
+// stage fully succeeds, so the fallback can rerun safely.
+func gluInto(dst, u, bias, scratch []float32, rows, width int) {
+	n := rows * width
+	if n > 0 && len(scratch) >= n {
+		sr := scratch[:n]
+		ok := true
+		for r := 0; r < rows && ok; r++ {
+			ur := u[r*2*width : (r+1)*2*width]
+			g := sr[r*width : (r+1)*width]
+			ok = simd.VecAddTo(g, ur[width:2*width], bias[width:]) && simd.VecScaleTo(g, g, -1)
+		}
+		ok = ok && simd.ExpF32To(sr, sr)
+		if ok {
+			for r := 0; r < rows; r++ {
+				ur := u[r*2*width : (r+1)*2*width]
+				dr := dst[r*width : (r+1)*width]
+				g := sr[r*width : (r+1)*width]
+				for c := range dr {
+					dr[c] = (ur[c] + bias[c]) / (1 + g[c])
+				}
+			}
+			return
+		}
+	}
 	for r := 0; r < rows; r++ {
 		ur := u[r*2*width : (r+1)*2*width]
 		dr := dst[r*width : (r+1)*width]
@@ -440,8 +506,10 @@ func gluInto(dst, u, bias []float32, rows, width int) {
 
 // depthwiseSilu applies the folded depthwise k9 SAME conv with SiLU on
 // time-major [t][width] rows (DEPTH op). The kernel reaches four rows in each
-// direction, so dst and src must not alias.
-func depthwiseSilu(dst, src, kern, bias []float32, t, width int) {
+// direction, so dst and src must not alias. The conv+bias stage stays scalar;
+// the SiLU stage routes exp through the bounded SIMD kernel when scratch is
+// available, falling back to siluF32 otherwise.
+func depthwiseSilu(dst, src, kern, bias, scratch []float32, t, width int) {
 	for r := 0; r < t; r++ {
 		for c := 0; c < width; c++ {
 			var s float32
@@ -452,25 +520,76 @@ func depthwiseSilu(dst, src, kern, bias []float32, t, width int) {
 				}
 				s += src[tt*width+c] * kern[c*9+j]
 			}
-			s += bias[c]
-			dst[r*width+c] = siluF32(s)
+			dst[r*width+c] = s + bias[c]
 		}
+	}
+	n := t * width
+	if n > 0 && len(scratch) >= n {
+		sr := scratch[:n]
+		d := dst[:n]
+		if simd.VecScaleTo(sr, d, -1) && simd.ExpF32To(sr, sr) {
+			for i := range d {
+				d[i] = d[i] / (1 + sr[i])
+			}
+			return
+		}
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = siluF32(dst[i])
 	}
 }
 
 // headNormRows applies per-head RMSNorm (weight shared across heads) with
 // optional RoPE at positions pos..pos+rows-1 (HEAD_NORM op). Layout is
-// [rows][heads*dim]; rotation pairs are (j, j+dim/2) within each head.
-func headNormRows(x, w []float32, rows, dim, heads, pos int, rope bool) {
+// [rows][heads*dim]; rotation pairs are (j, j+dim/2) within each head. When
+// ropeT is non-nil the precomputed rotary table is used; nil skips rotation.
+func headNormRows(x, w []float32, rows, dim, heads, pos int, ropeT []float32) {
 	for r := 0; r < rows; r++ {
 		base := r * heads * dim
 		for h := 0; h < heads; h++ {
 			off := base + h*dim
 			rmsNormInto(x[off:off+dim], x[off:off+dim], w, rmsEps)
-			if rope {
-				applyRoPEInPlace(x[off:off+dim], pos+r, dim)
+			if ropeT != nil {
+				applyRoPEInPlaceT(x[off:off+dim], ropeT, pos+r, dim)
 			}
 		}
+	}
+}
+
+// buildRoPETable precomputes cos/sin pairs for positions 0..maxPos-1 and
+// rotation indices 0..headDim/2-1 as [pos][j][2] float32. The arithmetic
+// mirrors applyRoPEInPlace exactly (float64 pow/cos/sin narrowed once), so
+// tabled rotation is bit-identical to the per-element computation.
+func buildRoPETable(maxPos, headDim int) []float32 {
+	half := headDim / 2
+	t := make([]float32, maxPos*half*2)
+	for pos := 0; pos < maxPos; pos++ {
+		fpos := float64(pos)
+		for j := 0; j < half; j++ {
+			freq := math.Pow(10000, -2*float64(j)/float64(headDim))
+			t[(pos*half+j)*2] = float32(math.Cos(fpos * freq))
+			t[(pos*half+j)*2+1] = float32(math.Sin(fpos * freq))
+		}
+	}
+	return t
+}
+
+// applyRoPEInPlaceT rotates x in place using the precomputed table. Positions
+// beyond the table fall back to the per-element computation.
+func applyRoPEInPlaceT(x, table []float32, pos, dim int) {
+	half := dim / 2
+	if (pos+1)*half*2 > len(table) {
+		applyRoPEInPlace(x, pos, dim)
+		return
+	}
+	base := pos * half * 2
+	for j := 0; j < half; j++ {
+		c := table[base+j*2]
+		s := table[base+j*2+1]
+		a := x[j]
+		b := x[j+half]
+		x[j] = a*c - b*s
+		x[j+half] = a*s + b*c
 	}
 }
 
@@ -510,16 +629,21 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, scores []flo
 			}
 			softmaxSliceInPlace(sr)
 		}
-		// out += scores @ v_h
+		// out += scores @ v_h. Iterate keys outermost so each val row
+		// (contiguous dim floats) is read once per score instead of striding
+		// by `stride` per output element.
 		for r := 0; r < rows; r++ {
 			sr := scores[r*keys : (r+1)*keys]
 			or := dst[r*width+h*dim : r*width+h*dim+dim]
-			for d := 0; d < dim; d++ {
-				var sum float32
-				for j := 0; j < keys; j++ {
-					sum += sr[j] * val[j*stride+kv+d]
+			for d := range or {
+				or[d] = 0
+			}
+			for j := 0; j < keys; j++ {
+				s := sr[j]
+				vr := val[j*stride+kv : j*stride+kv+dim]
+				for d := 0; d < dim; d++ {
+					or[d] += s * vr[d]
 				}
-				or[d] = sum
 			}
 		}
 	}
@@ -551,8 +675,13 @@ func sgemmNT(c, a, b []float32, m, n, k int, alpha float32, lda, ldb, ldc int, a
 }
 
 // softmaxRow computes an in-place softmax over the slice, matching the
-// reference (max-subtract, exp, normalise).
+// reference (max-subtract, exp, normalise). SoftmaxSIMDInPlace runs the exp
+// stage through the bounded SIMD kernel; the scalar float64-exp loop is the
+// fallback for exceptional input.
 func softmaxSliceInPlace(x []float32) {
+	if simd.SoftmaxSIMDInPlace(x) {
+		return
+	}
 	mx := float32(math.Inf(-1))
 	for _, v := range x {
 		if v > mx {

@@ -8,34 +8,37 @@ import (
 // decoderState holds the per-layer self-attention KV cache and the scratch
 // buffers for one greedy generation run.
 type decoderState struct {
-	key    [][]float32 // [ndec][LIMIT][KVHidden]
-	value  [][]float32 // [ndec][LIMIT][KVHidden]
-	x      []float32   // [LIMIT][DecHidden] (only PROMPT rows used)
-	z      []float32
-	q      []float32
-	k      []float32
-	val    []float32
-	att    []float32
-	u      []float32 // [LIMIT][DecInter]
-	v      []float32
-	scores []float32 // [8][LIMIT*LIMIT]
-	logits []float32 // [VocabSize]
+	key   [][]float32 // [ndec][LIMIT][KVHidden]
+	value [][]float32 // [ndec][LIMIT][KVHidden]
+	x     []float32   // [LIMIT][DecHidden] (only PROMPT rows used)
+	z     []float32
+	q     []float32
+	k     []float32
+	val   []float32
+	att   []float32
+	u     []float32 // [LIMIT][DecInter]
+	v     []float32
+	// siluScratch backs the exp(-x) temporary in SiLUMulExpTo.
+	siluScratch []float32
+	scores      []float32 // [8][LIMIT*LIMIT]
+	logits      []float32 // [VocabSize]
 }
 
 func newDecoderState(ndec int) *decoderState {
 	d := &decoderState{
-		key:    make([][]float32, ndec),
-		value:  make([][]float32, ndec),
-		x:      make([]float32, MaxNewLimit*DecHidden),
-		z:      make([]float32, MaxNewLimit*DecHidden),
-		q:      make([]float32, MaxNewLimit*DecHidden),
-		k:      make([]float32, MaxNewLimit*KVHidden),
-		val:    make([]float32, MaxNewLimit*KVHidden),
-		att:    make([]float32, MaxNewLimit*DecHidden),
-		u:      make([]float32, MaxNewLimit*DecInter),
-		v:      make([]float32, MaxNewLimit*DecInter),
-		scores: make([]float32, 8*MaxNewLimit*MaxNewLimit),
-		logits: make([]float32, VocabSize),
+		key:         make([][]float32, ndec),
+		value:       make([][]float32, ndec),
+		x:           make([]float32, MaxNewLimit*DecHidden),
+		z:           make([]float32, MaxNewLimit*DecHidden),
+		q:           make([]float32, MaxNewLimit*DecHidden),
+		k:           make([]float32, MaxNewLimit*KVHidden),
+		val:         make([]float32, MaxNewLimit*KVHidden),
+		att:         make([]float32, MaxNewLimit*DecHidden),
+		u:           make([]float32, MaxNewLimit*DecInter),
+		v:           make([]float32, MaxNewLimit*DecInter),
+		siluScratch: make([]float32, MaxNewLimit*DecInter),
+		scores:      make([]float32, 8*MaxNewLimit*MaxNewLimit),
+		logits:      make([]float32, VocabSize),
 	}
 	for i := range d.key {
 		d.key[i] = make([]float32, MaxNewLimit*KVHidden)
@@ -59,8 +62,8 @@ func (m *Model) decodeStep(d *decoderState, s *session, tokens []int, pos, rows 
 		gemmRows(d.q[:rows*w], d.z[:rows*w], l.selfQW, rows, w, w)
 		gemmRows(d.k[:rows*KVHidden], d.z[:rows*w], l.selfKW, rows, KVHidden, w)
 		gemmRows(d.val[:rows*KVHidden], d.z[:rows*w], l.selfVW, rows, KVHidden, w)
-		headNormRows(d.q[:rows*w], l.selfQN, rows, 128, 8, pos, true)
-		headNormRows(d.k[:rows*KVHidden], l.selfKN, rows, 128, 4, pos, true)
+		headNormRows(d.q[:rows*w], l.selfQN, rows, 128, 8, pos, s.m.ropeDec)
+		headNormRows(d.k[:rows*KVHidden], l.selfKN, rows, 128, 4, pos, s.m.ropeDec)
 		// CACHE: append values at pos.
 		cacheKey := d.key[i]
 		cacheVal := d.value[i]
@@ -73,7 +76,7 @@ func (m *Model) decodeStep(d *decoderState, s *session, tokens []int, pos, rows 
 		// Cross-attention over the encoder session.
 		rmsNormRows(d.z[:rows*w], d.x[:rows*w], l.crossNorm, rows, w, rmsEps)
 		gemmRows(d.q[:rows*w], d.z[:rows*w], l.crossQW, rows, w, w)
-		headNormRows(d.q[:rows*w], l.crossQN, rows, 128, 8, 0, false)
+		headNormRows(d.q[:rows*w], l.crossQN, rows, 128, 8, 0, nil)
 		attend(d.att[:rows*w], d.q[:rows*w], s.audioKey[i], s.audioVal[i], rows, s.t, 128, 8, scratch)
 		gemmRows(d.z[:rows*w], d.att[:rows*w], l.crossOW, rows, w, w)
 		biasResidualAdd(d.x[:rows*w], d.z[:rows*w], nil, rows, w)
@@ -81,15 +84,18 @@ func (m *Model) decodeStep(d *decoderState, s *session, tokens []int, pos, rows 
 		rmsNormRows(d.z[:rows*w], d.x[:rows*w], l.ffnNorm, rows, w, rmsEps)
 		gemmRows(d.u[:rows*DecInter], d.z[:rows*w], l.gateW, rows, DecInter, w)
 		gemmRows(d.v[:rows*DecInter], d.z[:rows*w], l.upW, rows, DecInter, w)
-		siluGateInPlace(d.u[:rows*DecInter], d.v[:rows*DecInter], rows, DecInter)
+		siluGateInPlace(d.u[:rows*DecInter], d.v[:rows*DecInter], d.siluScratch[:rows*DecInter], rows, DecInter)
 		gemmRows(d.z[:rows*w], d.u[:rows*DecInter], l.downW, rows, w, DecInter)
 		scaleResidualAdd(d.x[:rows*w], d.z[:rows*w], nil, rows, w, 1)
 	}
-	// Final norm on the last row, then tied-embedding logits.
+	// Final norm on the last row, then tied-embedding logits. The projection
+	// is a single-vector GEMV; gemmRows' batch=1 path runs parallel Sdot dots,
+	// which uses the NEON lanes fully, while the m=1 tile kernel wastes most
+	// of its vector width.
 	last := d.x[(rows-1)*w : rows*w]
 	normed := d.z[:w]
 	rmsNormInto(normed, last, m.decNorm, rmsEps)
-	sgemmNT(d.logits, normed, m.emb, 1, VocabSize, DecHidden, 1, w, DecHidden, VocabSize, 0, 0)
+	gemmRows(d.logits, normed, m.emb, 1, VocabSize, DecHidden)
 }
 
 // topToken mirrors the reference argmax: strictly-greater comparisons, -1 on

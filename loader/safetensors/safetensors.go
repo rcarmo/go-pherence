@@ -13,7 +13,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"unsafe"
 
+	simd "github.com/rcarmo/go-pherence/backends/simd/runtime"
 	"github.com/rcarmo/go-pherence/half"
 	"github.com/rcarmo/go-pherence/runtime/memory"
 )
@@ -317,9 +319,18 @@ func (f *File) GetFloat32(name string) ([]float32, []int, error) {
 		}
 		n := len(raw) / 2
 		out := make([]float32, n)
-		for i := 0; i < n; i++ {
-			bits := uint32(binary.LittleEndian.Uint16(raw[i*2:])) << 16
-			out[i] = math.Float32frombits(bits)
+		// BF16→F32 widening is a pure 16-bit left shift with no rounding, so
+		// the SIMD kernel is bit-identical to the scalar loop below. The raw
+		// region is 2-byte aligned for every BF16 payload; the uint16 view is
+		// valid because all supported architectures are little-endian, the
+		// same assumption binary.LittleEndian.Uint16 makes.
+		if n > 0 && uintptr(unsafe.Pointer(unsafe.SliceData(raw)))%2 == 0 {
+			simd.BF16WidenToF32(out, unsafe.Slice((*uint16)(unsafe.Pointer(unsafe.SliceData(raw))), n))
+		} else {
+			for i := 0; i < n; i++ {
+				bits := uint32(binary.LittleEndian.Uint16(raw[i*2:])) << 16
+				out[i] = math.Float32frombits(bits)
+			}
 		}
 		return out, info.Shape, nil
 
