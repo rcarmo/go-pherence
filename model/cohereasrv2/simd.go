@@ -49,6 +49,33 @@ func siluMulRow(dst, a, b []float32) {
 	simd.VecSiLUMul(dst, a, b)
 }
 
+// siluInPlace computes x[i] = silu(x[i]) through the runtime exp kernel:
+// negate, bounded SIMD exp, then divide — the same op order as the
+// depthwiseSilu and SiLUMulExpTo live paths. The scalar fallback keeps the
+// siluF32 reciprocal form. Work is chunked over a stack scratch so callers
+// do not need a large auxiliary buffer.
+func siluInPlace(x []float32) {
+	const block = 4096
+	var scratch [block]float32
+	for off := 0; off < len(x); off += block {
+		end := off + block
+		if end > len(x) {
+			end = len(x)
+		}
+		xb := x[off:end]
+		sc := scratch[:len(xb)]
+		if simd.VecScaleTo(sc, xb, -1) && simd.ExpF32To(sc, sc) {
+			for i, v := range xb {
+				xb[i] = v / (1 + sc[i])
+			}
+			continue
+		}
+		for i, v := range xb {
+			xb[i] = siluF32(v)
+		}
+	}
+}
+
 // softmaxRow computes in-place softmax over x[0:n] with max subtraction.
 func softmaxRow(x []float32, n int) {
 	if n <= 0 {

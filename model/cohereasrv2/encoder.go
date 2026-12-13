@@ -312,10 +312,12 @@ func conv2d(dst, src []float32, tIn, freqIn, r int, kern, bias []float32) {
 				s += src[(h*freqIn+w)*r+sc] * kern[ch*9+u*3+v]
 			}
 		}
-		if r == 1 {
-			s = s * sigmoidF32(s)
-		}
 		dst[i] = s
+	}
+	if r == 1 {
+		// conv0 SiLU epilogue: was a per-element scalar f64 exp inside the
+		// conv loop; now a chunked SIMD pass over the finished rows.
+		siluInPlace(dst[:tOut*freqOut*256])
 	}
 }
 
@@ -325,9 +327,10 @@ func conv2d(dst, src []float32, tIn, freqIn, r int, kern, bias []float32) {
 func pointwise(dst, src []float32, t, channels int, kern, bias, packed []float32, act bool) {
 	gemmRowsP(dst[:t*channels], src[:t*channels], kern, packed, t, channels, channels)
 	if act {
-		for i := 0; i < t*channels; i++ {
-			dst[i] = siluF32(dst[i] + bias[i%channels])
-		}
+		// Bias via whole-row tiling (VecAdd, bit-identical FADD), then the
+		// chunked SIMD SiLU pass — replaces the per-element f64 exp loop.
+		addBiasInPlace(dst[:t*channels], bias)
+		siluInPlace(dst[:t*channels])
 	} else {
 		for i := 0; i < t*channels; i++ {
 			dst[i] += bias[i%channels]
