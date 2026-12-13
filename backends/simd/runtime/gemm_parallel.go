@@ -55,6 +55,14 @@ func gemmRowsParallelDots(out, x, w []float32, batch, rows, cols int) bool {
 		wg.Add(1)
 		go func(rs, re int) {
 			defer wg.Done()
+			if batch == 1 {
+				// Autoregressive decode GEMV: one shared activation vector
+				// against many weight rows. gemvRowsDense walks 8/4/1 rows per
+				// call through the multi-chain dot kernels (bit-identical to
+				// per-row Sdot), amortizing call overhead and x reloads.
+				gemvRowsDense(out[rs:re], x[:cols], w[rs*cols:re*cols], re-rs, cols)
+				return
+			}
 			for row := rs; row < re; row++ {
 				wRow := w[row*cols : (row+1)*cols]
 				for b := 0; b < batch; b++ {
