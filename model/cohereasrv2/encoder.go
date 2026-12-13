@@ -80,8 +80,8 @@ type session struct {
 	m         *Model
 	t         int
 	projected []float32   // [t][DecHidden]
-	audioKey  [][]float32 // [ndec][t][DecHidden] head-normed
-	audioVal  [][]float32 // [ndec][t][DecHidden]
+	audioKey  [][]float32 // [ndec][8][t][128] head-major, head-normed
+	audioVal  [][]float32 // [ndec][8][t][128] head-major
 }
 
 // encodeAudio runs the pre-encode conv stack, all encoder layers, and the
@@ -139,7 +139,11 @@ func (m *Model) encodeAudio(mel []float32, frames int, taps *encodeTaps) (*sessi
 		copy(taps.lastPostNorm, sc.z[:steps*EncHidden])
 	}
 	gemmRowsP(s.projected, sc.z[:steps*EncHidden], m.bridge, m.bridgeP, steps, DecHidden, EncHidden)
-	// Cross-attention keys and values do not change during generation.
+	// Cross-attention keys and values do not change during generation. They
+	// are stored head-major [8][steps][128] so each decoder cross-attn head
+	// streams one contiguous block per token; the row-major layout reads 512B
+	// out of every 4KB and collapses to ~1.5 GB/s once the session leaves L2
+	// (see attend and TestZZAttLayoutBench).
 	s.audioKey = make([][]float32, len(m.dec))
 	s.audioVal = make([][]float32, len(m.dec))
 	for i := range m.dec {
@@ -149,9 +153,26 @@ func (m *Model) encodeAudio(mel []float32, frames int, taps *encodeTaps) (*sessi
 		gemmRowsP(ak, s.projected, l.crossKW, l.crossKP, steps, DecHidden, DecHidden)
 		gemmRowsP(av, s.projected, l.crossVW, l.crossVP, steps, DecHidden, DecHidden)
 		headNormRows(ak, l.crossKN, steps, 128, 8, 0, nil)
-		s.audioKey[i], s.audioVal[i] = ak, av
+		akHM := make([]float32, steps*DecHidden)
+		avHM := make([]float32, steps*DecHidden)
+		transposeHeadMajor(akHM, ak, steps)
+		transposeHeadMajor(avHM, av, steps)
+		s.audioKey[i], s.audioVal[i] = akHM, avHM
 	}
 	return s, nil
+}
+
+// transposeHeadMajor rearranges a row-major [rows][8*128] tensor into
+// head-major [8][rows][128]: dst[g*rows*128+r*128+d] = src[r*1024+g*128+d].
+// Values are only moved, never transformed.
+func transposeHeadMajor(dst, src []float32, rows int) {
+	const dim = 128
+	for g := 0; g < 8; g++ {
+		dblock := dst[g*rows*dim : (g+1)*rows*dim]
+		for r := 0; r < rows; r++ {
+			copy(dblock[r*dim:(r+1)*dim], src[r*8*dim+g*dim:r*8*dim+(g+1)*dim])
+		}
+	}
 }
 
 // captureCTC computes the auxiliary CTC scores from layer-8 encoder output.
@@ -332,7 +353,7 @@ func (l encLayer) run(sc *encoderScratch, t int) {
 	gemmRowsP(sc.val[:t*w], sc.z[:t*w], l.self.vW, l.self.vP, t, w, w)
 	headNormRows(sc.q[:t*w], l.self.qN, t, EncHeadDim, EncHeads, 0, sc.ropeT)
 	headNormRows(sc.k[:t*w], l.self.kN, t, EncHeadDim, EncHeads, 0, sc.ropeT)
-	attend(sc.att[:t*w], sc.q[:t*w], sc.k[:t*w], sc.val[:t*w], t, t, EncHeadDim, 8, sc.scores)
+	attend(sc.att[:t*w], sc.q[:t*w], sc.k[:t*w], sc.val[:t*w], t, t, EncHeadDim, 8, false, sc.scores)
 	gemmRowsP(sc.z[:t*w], sc.att[:t*w], l.self.outW, l.self.outP, t, w, w)
 	biasResidualAdd(sc.x[:t*w], sc.z[:t*w], l.self.outB, t, w)
 	// Conv module.
@@ -611,14 +632,35 @@ func applyRoPEInPlace(x []float32, pos, dim int) {
 // q has stride 8*dim; k and v have stride kvheads*dim. The causal mask applies
 // only when kvheads == 4 and rows > 1 (decoder self-attention), mirroring the
 // reference ATTENTION op exactly.
-func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, scores []float32) {
+// attend computes multi-head attention over rows query rows with 8 query
+// heads. k and val are either row-major [keys][kvheads*dim] (KV group g's
+// block at column g*dim) or, when headMajor, head-major [kvheads][keys][dim]
+// (group g's block contiguous at g*keys*dim). Cross-attention passes
+// headMajor=true: every decoder token re-streams all layers' K/V, and the
+// row-major 512B-per-4KB stride pattern measures ~1.5 GB/s once the session
+// leaves L2 while head-major streams ~22 GB/s. Both layouts hold the same
+// logical values and the kernels walk keys ascending either way, so results
+// are bit-identical.
+func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bool, scores []float32) {
 	alpha := float32(1 / math.Sqrt(float64(dim)))
 	width := dim * 8
 	stride := kvheads * dim
 	for h := 0; h < 8; h++ {
-		kv := h * kvheads / 8 * dim
+		g := h * kvheads / 8 // KV head group for this query head
+		// Per-layout addressing of element (key j, group g, dim d):
+		//   row-major:  j*stride + g*dim + d
+		//   head-major: g*keys*dim + j*dim + d
+		kBase, vBase := k, val
+		rowStride := stride
+		off := g * dim
+		if headMajor {
+			kBase = k[g*keys*dim:]
+			vBase = val[g*keys*dim:]
+			rowStride = dim
+			off = 0
+		}
 		// scores = q_h @ k_h^T
-		sgemmNT(scores, q, k, rows, keys, dim, alpha, width, stride, keys, h*dim, kv)
+		sgemmNT(scores, q, kBase, rows, keys, dim, alpha, width, rowStride, keys, h*dim, off)
 		// causal mask + softmax per row
 		for r := 0; r < rows; r++ {
 			sr := scores[r*keys : (r+1)*keys]
@@ -642,14 +684,14 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, scores []flo
 		}
 		if rows > 0 && keys > 0 {
 			cEnd := (rows-1)*width + h*dim + dim
-			bEnd := kv + (keys-1)*stride + dim
-			if !simd.SgemmNNTo(dst[h*dim:cEnd], scores[:rows*keys], val[kv:bEnd], rows, dim, keys, 1, keys, stride, width) {
+			bEnd := off + (keys-1)*rowStride + dim
+			if !simd.SgemmNNTo(dst[h*dim:cEnd], scores[:rows*keys], vBase[off:bEnd], rows, dim, keys, 1, keys, rowStride, width) {
 				for r := 0; r < rows; r++ {
 					sr := scores[r*keys : (r+1)*keys]
 					or := dst[r*width+h*dim : r*width+h*dim+dim]
 					for j := 0; j < keys; j++ {
 						s := sr[j]
-						vr := val[j*stride+kv : j*stride+kv+dim]
+						vr := vBase[off+j*rowStride : off+j*rowStride+dim]
 						for d := 0; d < dim; d++ {
 							or[d] += s * vr[d]
 						}

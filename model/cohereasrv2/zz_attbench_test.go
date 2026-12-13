@@ -66,3 +66,86 @@ func TestZZAttBench(t *testing.T) {
 		t.Logf("SgemmNNTo  %4dx%4dx%4d: %8.3f ms %6.2f GFLOP/s", m, n, k, dt*1e3, flops/dt/1e9)
 	}
 }
+
+// TestZZAttLayoutBench compares the row-major [keys][1024] cross-attn KV
+// layout (current: each head reads 512B out of every 4KB) against a head-major
+// [8][keys][128] layout (contiguous per head) for the decode cross-attn shape
+// m=1, n=128, k=425 over all 8 heads. "hot" keeps one 1.7MB buffer resident;
+// "pool" round-robins 4 layer-sized buffers (~7MB) to approximate the in-situ
+// working set. Gated.
+func TestZZAttLayoutBench(t *testing.T) {
+	if os.Getenv("ATT_BENCH") == "" {
+		t.Skip("ATT_BENCH not set")
+	}
+	const keys, dim, heads = 425, 128, 8
+	const rowMajorStride = heads * dim // 1024, current layout
+	iters := 200
+	scores := make([]float32, keys)
+	for i := range scores {
+		scores[i] = float32(i%13) * 0.001
+	}
+	dst := make([]float32, dim)
+
+	// fill constructs logical V[key][head][dim] in the requested layout.
+	fill := func(buf []float32, headMajor bool) {
+		for p := 0; p < keys; p++ {
+			for h := 0; h < heads; h++ {
+				for d := 0; d < dim; d++ {
+					v := float32((p*7+h*13+d*3)%29) * 0.01
+					if headMajor {
+						buf[h*keys*dim+p*dim+d] = v
+					} else {
+						buf[p*rowMajorStride+h*dim+d] = v
+					}
+				}
+			}
+		}
+	}
+
+	for _, mode := range []string{"hot", "pool"} {
+		for _, headMajor := range []bool{false, true} {
+			name := "row-major"
+			if headMajor {
+				name = "head-major"
+			}
+			nBuf := 1
+			if mode == "pool" {
+				nBuf = 4
+			}
+			bufs := make([][]float32, nBuf)
+			for b := range bufs {
+				bufs[b] = make([]float32, keys*rowMajorStride)
+				fill(bufs[b], headMajor)
+			}
+			// one pass = all 8 heads over one buffer
+			pass := func(buf []float32) {
+				clear(dst)
+				for h := 0; h < heads; h++ {
+					var b []float32
+					var ldb int
+					if headMajor {
+						b = buf[h*keys*dim : h*keys*dim+keys*dim]
+						ldb = dim
+					} else {
+						b = buf[h*dim:]
+						ldb = rowMajorStride
+					}
+					if !simd.SgemmNNTo(dst, scores, b, 1, dim, keys, 1, keys, ldb, dim) {
+						t.Fatal("SgemmNNTo rejected")
+					}
+				}
+			}
+			// warmup
+			for b := range bufs {
+				pass(bufs[b])
+			}
+			t0 := time.Now()
+			for it := 0; it < iters; it++ {
+				pass(bufs[it%nBuf])
+			}
+			dt := time.Since(t0).Seconds() / float64(iters)
+			t.Logf("%-10s %-5s 8-head cross pass: %8.4f ms (%.2f GB/s over 1.74MB)",
+				name, mode, dt*1e3, 1.74/dt/1e3)
+		}
+	}
+}
