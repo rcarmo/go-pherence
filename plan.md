@@ -96,8 +96,15 @@ Progress checklist:
         indexing found every read in-bounds; atp-c2 (55 s) never faulted while
         long30 (30 s) did, so not shape/length-dependent. Likely transient
         (memory pressure during the 4 GB re-download, or a stale binary).
-        **Watch for recurrence; if it returns, reproduce under delve with the
-        exact buffer addresses.** Not a blocker.
+        **Recurred a 2nd time** (2026-12-13): SIGBUS in `gebpMicroKernel`
+        (gebp_arm64.s:54, packed-B read one page past a mapped region) during
+        the first `TestDecoderSequences` run after the attend-NN change — a
+        different kernel, an untouched code path (encoder FF prepacked GEMM,
+        k=1280/n=3840). **8 subsequent runs clean** (3 + 5 stress); dmesg shows
+        no EDAC/mCE/hardware errors. Same profile: one-off, unreproducible,
+        arm64 asm GEMM kernel, parallel-worker load. Still not understood;
+        keep watching — if it returns a 3rd time, build a stress harness and
+        catch it under delve with the exact buffer addresses. Not a blocker.
 
 ## Status: parity complete + ~3× CPU optimization (NEON/ASIMD, arm64)
 
@@ -105,12 +112,15 @@ The port matches the C reference (antirez/cohere-asr.c @ 41d2e04) **exactly** on
 all three fixtures (en_us, ja_jp, de_de) — byte-identical transcripts, reverified
 after every optimization step:
 
-| phase | before | after |
-|---|---|---|
-| model load | 4.9 s | **2.5 s** |
-| encode (10 s audio) | 14.6 s | **~7.8 s** |
-| decode (35–57 tokens) | 7.1 s | **1.5–2.7 s** |
-| wall (en_us) | ~36 s | **~12.5 s** |
+| phase | before | after | after attend-NN (a2bc1f95) |
+|---|---|---|---|
+| model load | 4.9 s | **2.5 s** | 2.5 s |
+| encode (10 s audio) | 14.6 s | **~7.8 s** | ~7.8 s |
+| decode (35–57 tokens) | 7.1 s | **1.5–2.7 s** | unchanged (noisy) |
+| wall (en_us) | ~36 s | **~12.5 s** | ~12.5 s |
+| encode (35 s segment) | — | 44.9 s | **37.2 s** (−17%) |
+| decode (35 s segment) | — | 19.0 s mean | 17.9 s mean (noisy) |
+| wall (35 s segment) | — | ~63 s | **~54 s** (−14%) |
 
 Target CPU: CIX P1 (ARMv9, 12 cores). ISA: baseline A64/NEON (the Go plan9
 assembler emits no SVE; existing repo kernels are NEON). All assembly lives in
@@ -168,6 +178,27 @@ APIs with scalar fallbacks.
    bit-identical); `attend` scores@v loop reordered (keys outer, dim inner —
    same accumulation order); regression tests `sgemm_test.go`, `mt_test.go`.
 
+8. **Attention scores@v → runtime NN GEMM** (`a2bc1f95`) — profiling showed
+   `attend`'s scalar `scores @ v_h` triple loop was 12% of encode CPU and ~34%
+   of decode CPU (the top flat cost in both phase profiles). Replaced with one
+   `simd.SgemmNNTo` call per head (alpha=1, zeroed dst block first; scalar path
+   kept as fallback). The arm64 kernel walks keys ascending with a single VFMLA
+   accumulator per output element — the same fused op order as the scalar loop
+   (`or[d] += s*vr[d]` contracts to FMADDS) and alpha=1.0 scales exactly — so
+   results are **bit-identical**: verified 8/8 parity checks (3 fixtures vs
+   samples.json/C-oracle, long30 vs baseline, atp-c1..c4 VTTs vs baseline)
+   plus `TestDecoderSequences` 35/35 tokens × 8 clean runs. Microbench
+   (`ATT_BENCH=1`): 425×160×425 encoder head 25.6→4.96 ms (**5.2×**),
+   6×128×431 decode 1.37→0.094 ms (**14.6×**). End-to-end on a 35 s segment
+   (6 alternating A/B rounds): **encode 44.9→37.2 s (−17%)**, decode unchanged
+   within noise (median 18.7→16.6 s), wall ~63→~54 s. Caveat: the decode
+   microbench measured hot-cache buffers; in-situ `audioVal` is cold per token
+   and the kernel's column-tile passes are less prefetch-friendly than the
+   scalar loop's contiguous row reads — decode shows no win either way.
+   **Remaining decode bottlenecks** (from `/tmp/decode.prof`): `sdotAsm` 49%
+   flat via `gemmRowsParallelDots` (small decode shapes miss the rows≥256
+   gating) + ~20% scheduler churn from per-GEMV worker spawns.
+
 ### Remaining (performance only; Go == C byte-exact on all 3 fixtures)
 
 **Fixture-parity nuance (verified post-repair):** Go reproduces the **C
@@ -180,11 +211,18 @@ C-implementation-vs-transformers Japanese detok discrepancy (the "ビー"→"B"
 rendering plus a dropped comma), **not a Go regression**; Go is faithful to the
 C oracle. So "byte-exact" below means **vs the C reference**.
 
-- `attend` scores@v is scalar: vectorizing via `VecScaleAdd` would switch
-  mul+add → FMA (single rounding) — parity risk not worth ~0.5 s without a
-  dedicated non-fused kernel.
+- ~~`attend` scores@v is scalar~~ — **done** (item 8, `a2bc1f95`): routed
+  through `simd.SgemmNNTo`, bit-identical (same fused-FMA op order), encode
+  −17%.
 - arm64 `siluFinish` scalar (<0.12 s); `dotrowsx4/8_arm64` absent (off hot path).
 - GEMM worker cap 4 is the end-to-end optimum on this 12-core part.
+- Decode GEMV path: `gemmRowsParallelDots`/`sdotAsm` dominate (49% flat);
+  small decode shapes miss the `rows>=256` parallel gating and pay
+  goroutine-spawn churn per call — a persistent worker pool or a
+  small-shape GEMV kernel is the next decode lever.
+- arm64 `SgemmNN` kernel is a rank-1 broadcast formulation (~11.7 GF/s vs
+  44–101 GF/s for the prepacked GEBP path); a register-blocked rewrite is the
+  larger attention win if attend ever matters again at scale.
 - SVE/SVE2/i8mm/SVEBF16 unused: Go toolchain emits baseline A64 only;
   `capabilities.go` does not yet report SVE.
 - Pre-existing, unrelated failures (reproduced on a clean HEAD worktree):
