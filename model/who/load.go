@@ -98,6 +98,7 @@ func float16ToFloat32(h uint16) float32 {
 
 // graphSpec is one executable graph from graphs.json (format 1).
 type graphSpec struct {
+	name    string            // graph key within graphs.json; set at load time
 	Weights string            `json:"weights"`
 	Inputs  []ioSpec          `json:"inputs"`
 	Outputs []ioSpec          `json:"outputs"`
@@ -150,6 +151,7 @@ func Load(dir string) (*model, error) {
 	m := &model{dir: dir, graphs: graphs}
 	// Load each graph's weights and materialize initializers as constant values.
 	for name, g := range graphs {
+		g.name = name
 		sf, err := safetensors.Open(filepath.Join(dir, g.Weights))
 		if err != nil {
 			return nil, fmt.Errorf("who: open %s weights: %w", name, err)

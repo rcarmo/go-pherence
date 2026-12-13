@@ -22,10 +22,11 @@
 //
 // MatMulNBits weights are dequantized to float32 in NT-GEMM layout:
 //
-//	W[n, k] = float32(int8(B[n, k/block, k%block])) * scale[n, k/block]
+//	W[n, k] = (float32(B[n, k/block, k%block]) - 128) * scale[n, k/block]
 //
-// stored [N, K] row-major so C = A @ Wᵀ runs through the packed NT GEMM in
-// backends/simd. Constant node tensors are materialized as named tensors and
+// where B is uint8 holding the int8 codes with a +128 offset (verified
+// bit-exact against onnxruntime). Stored [N, K] row-major so C = A @ Wᵀ runs
+// through the packed NT GEMM in backends/simd. Constant node tensors are materialized as named tensors and
 // the node is rewritten to reference them. Everything else passes through
 // with its attributes copied verbatim.
 //
@@ -172,9 +173,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 		"graphs":     stats,
 		"frontend":   "weights_frontend.safetensors",
 		"notes": []string{
-			"MatMulNBits dequantized to float32 NT layout W[n,k]=int8(B[n,k/blk,k%blk])*scale[n,k/blk]",
+			"MatMulNBits dequantized to float32 NT layout W[n,k]=(uint8(B[n,k/blk,k%blk])-128)*scale[n,k/blk]",
 			"Constant node tensors materialized as <node>#const",
-			"mel/voice bank trailing floats (2 per file) dropped",
+			"mel/voice bank 8-byte shape headers stripped",
 		},
 	}
 	mb, err := json.MarshalIndent(meta, "", "  ")
@@ -336,9 +337,10 @@ func convertMatMulNBits(n onnx.Node, initByName map[string]*onnx.Tensor) (nodeJS
 	return nj, tensors, nil
 }
 
-// dequantNBits expands a symmetric int8 block-quantized weight matrix.
-// B is uint8 [N, K/blk, blk] holding int8 values; scales is float32 [N, K/blk].
-// The result is float32 [N, K] row-major (NT-GEMM layout).
+// dequantNBits expands a block-quantized weight matrix. B is uint8
+// [N, K/blk, blk] holding int8 codes stored with a +128 offset (the true code
+// is B-128; verified bit-exact against onnxruntime). scales is float32
+// [N, K/blk]. The result is float32 [N, K] row-major (NT-GEMM layout).
 func dequantNBits(b, s *onnx.Tensor, k, n, blk int) ([]float32, error) {
 	if k%blk != 0 {
 		return nil, fmt.Errorf("K=%d not divisible by block_size=%d", k, blk)
@@ -365,7 +367,7 @@ func dequantNBits(b, s *onnx.Tensor, k, n, blk int) ([]float32, error) {
 			base := (nn*kBlk + kb) * blk
 			row := nn*k + kb*blk
 			for i := 0; i < blk; i++ {
-				w[row+i] = float32(int8(bRaw[base+i])) * sv
+				w[row+i] = (float32(bRaw[base+i]) - 128) * sv
 			}
 		}
 	}
@@ -517,37 +519,55 @@ func tensorToWrite(t *onnx.Tensor) (safetensors.WriteTensor, error) {
 	}
 }
 
+// bankGrid checks a mel/voice bank sidecar's 8-byte header (mels, bins as LE
+// u32) against the expected shape and returns the float count that follows it.
+// The banks are stored Kaldi-style with a shape header, not as bare floats.
+func bankGrid(name string, raw []byte, wantMels, wantBins int) (int, error) {
+	if len(raw) < 8 {
+		return 0, fmt.Errorf("%s is truncated", name)
+	}
+	mels := int(binary.LittleEndian.Uint32(raw))
+	bins := int(binary.LittleEndian.Uint32(raw[4:]))
+	if mels != wantMels || bins != wantBins {
+		return 0, fmt.Errorf("%s header says %d x %d, want %d x %d", name, mels, bins, wantMels, wantBins)
+	}
+	if want := 8 + 4*mels*bins; len(raw) != want {
+		return 0, fmt.Errorf("%s has %d bytes, want %d", name, len(raw), want)
+	}
+	return mels * bins, nil
+}
+
 // convertFrontend converts the mel/voice banks and embed MLP sidecars.
 func convertFrontend(dir string, out map[string]safetensors.WriteTensor, stdout io.Writer) error {
-	// who_mel_banks.f32: [23, 257] float32 row-major + 2 trailing floats.
+	// who_mel_banks.f32: 8-byte header (mels, bins as LE u32), then [mels, bins]
+	// float32 row-major.
 	melRaw, err := os.ReadFile(filepath.Join(dir, "who_mel_banks.f32"))
 	if err != nil {
 		return err
 	}
-	melN := len(melRaw) / 4
-	const melGrid = 23 * 257
-	if melN != melGrid+2 {
-		return fmt.Errorf("who_mel_banks.f32 has %d floats, want %d (+2 trailing)", melN, melGrid)
+	melGrid, err := bankGrid("who_mel_banks.f32", melRaw, 23, 257)
+	if err != nil {
+		return err
 	}
 	mel := make([]float32, melGrid)
 	for i := 0; i < melGrid; i++ {
-		mel[i] = math.Float32frombits(binary.LittleEndian.Uint32(melRaw[i*4:]))
+		mel[i] = math.Float32frombits(binary.LittleEndian.Uint32(melRaw[8+i*4:]))
 	}
 	out["frontend.mel_banks"] = safetensors.WriteTensor{DType: "F32", Shape: []int{23, 257}, Data: float32Bytes(mel)}
 
-	// who_voice_banks.f32: [80, 257] + 2 trailing floats.
+	// who_voice_banks.f32: 8-byte header (mels, bins as LE u32), then [mels, bins]
+	// float32 row-major.
 	vbRaw, err := os.ReadFile(filepath.Join(dir, "who_voice_banks.f32"))
 	if err != nil {
 		return err
 	}
-	vbN := len(vbRaw) / 4
-	const vbGrid = 80 * 257
-	if vbN != vbGrid+2 {
-		return fmt.Errorf("who_voice_banks.f32 has %d floats, want %d (+2 trailing)", vbN, vbGrid)
+	vbGrid, err := bankGrid("who_voice_banks.f32", vbRaw, 80, 257)
+	if err != nil {
+		return err
 	}
 	vb := make([]float32, vbGrid)
 	for i := 0; i < vbGrid; i++ {
-		vb[i] = math.Float32frombits(binary.LittleEndian.Uint32(vbRaw[i*4:]))
+		vb[i] = math.Float32frombits(binary.LittleEndian.Uint32(vbRaw[8+i*4:]))
 	}
 	out["frontend.voice_banks"] = safetensors.WriteTensor{DType: "F32", Shape: []int{80, 257}, Data: float32Bytes(vb)}
 

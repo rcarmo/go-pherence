@@ -3,7 +3,10 @@ package who
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // executor runs one graph over a value environment. Values are immutable once
@@ -56,11 +59,51 @@ func (g *graphSpec) Run(inputs map[string]*value) (map[string]*value, error) {
 			for _, o := range n.Outputs {
 				if v, ok := ex.vals[o]; ok {
 					shapes += fmt.Sprintf("%s%v(n=%d)", o, v.shape, v.numel())
+					if v.kind == 0 && len(v.f32) > 0 {
+						mn, mx, sum := v.f32[0], v.f32[0], 0.0
+						for _, x := range v.f32 {
+							if x < mn {
+								mn = x
+							}
+							if x > mx {
+								mx = x
+							}
+							sum += float64(x)
+						}
+						shapes += fmt.Sprintf(" [%.3g/%.3g/%.3g]", mn, mx, sum/float64(len(v.f32)))
+					}
 				}
 			}
 			fmt.Printf("TRACE %s %s -> %s\n", n.Op, n.Name, shapes)
 		}
 	}
+	// Optional: dump every f32 value for offline comparison against a
+	// reference runtime (onnxruntime) on identical inputs.
+	if dir := os.Getenv("WHO_TRACE_DUMP"); dir != "" {
+		sub := filepath.Join(dir, g.name)
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			return nil, err
+		}
+		var man strings.Builder
+		for name, v := range ex.vals {
+			if v.kind != 0 || len(v.f32) == 0 {
+				continue
+			}
+			fn := sanitizeTensor(name)
+			man.WriteString(fn)
+			for _, d := range v.shape {
+				man.WriteString(" " + strconv.Itoa(d))
+			}
+			man.WriteString("\n")
+			if err := writeRawF32(filepath.Join(sub, fn+".f32"), v.f32); err != nil {
+				return nil, err
+			}
+		}
+		if err := os.WriteFile(filepath.Join(sub, "manifest.txt"), []byte(man.String()), 0o644); err != nil {
+			return nil, err
+		}
+	}
+
 	out := make(map[string]*value, len(g.Outputs))
 	for _, o := range g.Outputs {
 		v, ok := ex.vals[o.Name]
@@ -147,4 +190,15 @@ func (g *graphSpec) topoSort() ([]int, error) {
 		return nil, fmt.Errorf("who: graph has a cycle (%d/%d nodes ordered)", len(order), len(g.Nodes))
 	}
 	return order, nil
+}
+
+// sanitizeTensor makes an ONNX tensor name safe for use as a filename; the
+// same transform is applied on the reference-runtime side so dumps align.
+func sanitizeTensor(name string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return '_'
+	}, name)
 }
