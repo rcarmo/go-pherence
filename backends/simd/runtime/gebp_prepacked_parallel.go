@@ -7,11 +7,13 @@ import (
 	"github.com/rcarmo/go-pherence/internal/checked"
 )
 
-// SgemmNTPrepackedParallelTo partitions complete 16-column panels across at
-// most four workers. Each worker calls the checked prepacked kernel on
-// disjoint output columns, so each output accumulates in the same order as
-// SgemmNTPrepackedTo. For small jobs and unavailable SIMD it uses that kernel
-// directly. The caller owns all slices; no goroutine survives this call.
+// SgemmNTPrepackedParallelTo partitions complete 16-column panels across up
+// to GOMAXPROCS workers, throttled so each worker gets a meaningful share of
+// the GEMM work. Each worker calls the checked prepacked kernel on disjoint
+// output columns, so each output accumulates in the same order as
+// SgemmNTPrepackedTo — results are bit-identical at any worker count. For
+// small jobs and unavailable SIMD it uses that kernel directly. The caller
+// owns all slices; no goroutine survives this call.
 func SgemmNTPrepackedParallelTo(c, a, weights, packed []float32, m, n, k int, alpha float32, lda, ldb, ldc int) bool {
 	if !validSgemmSliceArgs(c, a, weights, m, n, k, lda, ldb, ldc, true) {
 		return false
@@ -20,7 +22,20 @@ func SgemmNTPrepackedParallelTo(c, a, weights, packed []float32, m, n, k int, al
 	if !ok || len(packed) < packedLen || packedLen > 0 && (!float32SlicesDisjoint(packed[:packedLen], c) || !float32SlicesDisjoint(packed[:packedLen], a) || !float32SlicesDisjoint(packed[:packedLen], weights)) {
 		return false
 	}
-	workers := min(runtime.GOMAXPROCS(0), 4, panels)
+	workers := min(runtime.GOMAXPROCS(0), panels)
+	// Column partitioning is bit-exact at any worker count (each output panel
+	// accumulates over k in the same order in exactly one worker), so the only
+	// cost of more workers is goroutine spawn/join. Require ~8M MACs of GEMM
+	// work per worker so that overhead stays negligible; smaller jobs fall
+	// through to the serial kernel below. The previous hard cap of four left
+	// the encoder's batch GEMMs at ~2.4 cores on a 12-core machine.
+	if mn, okMN := checked.MulInt(m, n); okMN {
+		if work, okK := checked.MulInt(mn, k); okK {
+			if w := work >> 23; w < workers {
+				workers = max(w, 1)
+			}
+		}
+	}
 	// Preserve the serial API's behaviour for overlapping raw operands;
 	// partitioning such input would introduce concurrent reads and writes.
 	if !HasSgemmAsm || m < 64 || n < 256 || k < 256 || workers < 2 || !float32SlicesDisjoint(c, a) || !float32SlicesDisjoint(c, weights) {
