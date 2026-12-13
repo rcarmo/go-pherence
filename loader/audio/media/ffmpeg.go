@@ -313,9 +313,33 @@ func sniffSource(path string) (sourceKind, error) {
 			return sourceKind{}, fmt.Errorf("%w: expected ISO BMFF content", ErrUnsupportedInput)
 		}
 		return sourceKind{demuxer: "mov", container: "mov", disableExternalRef: true}, nil
+	case ".mp3":
+		if !isMP3(buf) {
+			return sourceKind{}, fmt.Errorf("%w: expected ID3 tag or MPEG frame sync", ErrUnsupportedInput)
+		}
+		return sourceKind{demuxer: "mp3", container: "mp3"}, nil
+	case ".flac":
+		if len(buf) < 4 || string(buf[0:4]) != "fLaC" {
+			return sourceKind{}, fmt.Errorf("%w: expected fLaC content", ErrUnsupportedInput)
+		}
+		return sourceKind{demuxer: "flac", container: "flac"}, nil
+	case ".ogg", ".opus":
+		if len(buf) < 4 || string(buf[0:4]) != "OggS" {
+			return sourceKind{}, fmt.Errorf("%w: expected OggS content", ErrUnsupportedInput)
+		}
+		return sourceKind{demuxer: "ogg", container: "ogg"}, nil
 	default:
 		return sourceKind{}, fmt.Errorf("%w: unsupported extension %q", ErrUnsupportedInput, ext)
 	}
+}
+
+// isMP3 reports whether buf begins with an ID3v2 tag or an MPEG frame sync
+// word (eleven set bits), the two ways a real MP3 file starts.
+func isMP3(buf []byte) bool {
+	if len(buf) >= 3 && string(buf[0:3]) == "ID3" {
+		return true
+	}
+	return len(buf) >= 2 && buf[0] == 0xFF && buf[1]&0xE0 == 0xE0
 }
 
 func parseProbeJSON(data []byte, path string, container string, size int64, maxDuration time.Duration) (ProbeResult, error) {

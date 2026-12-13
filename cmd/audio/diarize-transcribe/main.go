@@ -1,11 +1,13 @@
 // Command diarize-transcribe combines speaker diarization (desert-ant Who)
 // and transcription (Cohere Transcribe 2.0) into one speaker-labeled
-// transcript. It reads a PCM WAV, runs Who to get speaker turns and Cohere to
-// get word-timestamped text, aligns each word to the turn that covers it, and
-// writes a WebVTT caption file plus a JSON document.
+// transcript. It reads a PCM WAV directly or decodes compressed audio (MP3,
+// M4A/MP4/MOV, FLAC, OGG/OPUS) via the system ffmpeg, runs Who to get speaker
+// turns and Cohere to get word-timestamped text, aligns each word to the turn
+// that covers it, and writes a WebVTT caption file plus a JSON document.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,11 +15,13 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/rcarmo/go-pherence/loader/audio"
+	"github.com/rcarmo/go-pherence/loader/audio/media"
 	"github.com/rcarmo/go-pherence/model/cohereasrv2"
 	"github.com/rcarmo/go-pherence/model/who"
 )
@@ -44,7 +48,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	var opts options
 	fs.StringVar(&opts.whoDir, "who", "", "Who native model directory (who-convert output)")
 	fs.StringVar(&opts.modelDir, "model", "", "Cohere Transcribe 2.0 model directory")
-	fs.StringVar(&opts.audioPath, "audio", "", "Input PCM WAV (resampled to 16 kHz)")
+	fs.StringVar(&opts.audioPath, "audio", "", "Input audio: PCM WAV, or MP3/M4A/MP4/MOV/FLAC/OGG/OPUS decoded via ffmpeg")
 	fs.StringVar(&opts.out, "out", "", "Output base path; writes <out>.vtt and <out>.json (default: audio stem)")
 	fs.StringVar(&opts.language, "language", "auto", "Transcription language (code, name, or auto)")
 	fs.BoolVar(&opts.silent, "silent", false, "Suppress progress output on stderr")
@@ -57,14 +61,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if opts.whoDir == "" || opts.modelDir == "" || opts.audioPath == "" {
 		return errors.New("-who, -model and -audio are required")
 	}
-	if ext := strings.ToLower(filepath.Ext(opts.audioPath)); ext != ".wav" {
-		return fmt.Errorf("unsupported audio %q: accepts PCM WAV only", ext)
-	}
-
 	started := time.Now()
-	samples, rate, err := audio.WAV(opts.audioPath)
+	samples, rate, err := loadAudio(context.Background(), opts.audioPath)
 	if err != nil {
-		return fmt.Errorf("%s: %w", opts.audioPath, err)
+		return err
 	}
 	if rate != cohereasrv2.AudioSampleRate {
 		samples = audio.ResampleSinc(samples, rate, cohereasrv2.AudioSampleRate)
@@ -131,6 +131,49 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprint(stdout, vtt)
 	return nil
+}
+
+// loadAudio reads mono samples from path. PCM WAV is read directly; other
+// supported formats are decoded to the canonical 16 kHz mono WAV with the
+// system ffmpeg/ffprobe via the media adapter, then read from the temp file.
+func loadAudio(ctx context.Context, path string) ([]float32, int, error) {
+	if strings.ToLower(filepath.Ext(path)) == ".wav" {
+		samples, rate, err := audio.WAV(path)
+		if err != nil {
+			return nil, 0, fmt.Errorf("%s: %w", path, err)
+		}
+		return samples, rate, nil
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return nil, 0, fmt.Errorf("decode %s: ffmpeg not found in PATH: %w", path, err)
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		return nil, 0, fmt.Errorf("decode %s: ffprobe not found in PATH: %w", path, err)
+	}
+	adapter, err := media.NewFFmpeg(media.Config{
+		FFmpegPath:    ffmpeg,
+		FFprobePath:   ffprobe,
+		MaxInputBytes: 2 << 30, // long-form episodes; duration cap stays at the 4 h default
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("decode %s: %w", path, err)
+	}
+	tmpDir, err := os.MkdirTemp("", "diarize-transcribe-*")
+	if err != nil {
+		return nil, 0, fmt.Errorf("temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	decoded := filepath.Join(tmpDir, "input.wav")
+	if _, err := adapter.DecodeToFile(ctx, path, decoded); err != nil {
+		return nil, 0, fmt.Errorf("decode %s: %w", path, err)
+	}
+	samples, rate, err := audio.WAV(decoded)
+	if err != nil {
+		return nil, 0, fmt.Errorf("decode %s: %w", path, err)
+	}
+	return samples, rate, nil
 }
 
 // word is one transcribed token with its timestamp and assigned speaker.

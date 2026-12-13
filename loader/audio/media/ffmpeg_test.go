@@ -522,3 +522,50 @@ func assertLastPair(t *testing.T, args []string, k, v string) {
 	}
 	t.Fatalf("args %v missing pair %q %q", args, k, v)
 }
+
+func TestSniffSourceAdditionalFormats(t *testing.T) {
+	pad := func(prefix string, n int) []byte {
+		b := []byte(prefix)
+		for len(b) < n {
+			b = append(b, 0)
+		}
+		return b[:n]
+	}
+	tests := []struct {
+		name    string
+		ext     string
+		content []byte
+		wantOK  bool
+	}{
+		{"mp3 with id3v2 tag", ".mp3", pad("ID3\x03\x00\x00\x00\x00\x00\x00", 16), true},
+		{"mp3 with frame sync", ".mp3", []byte{0xFF, 0xFB, 0x90, 0x00, 0x64, 0x00, 0x1C, 0x33}, true},
+		{"mp3 wrong content", ".mp3", pad("not audio at all", 16), false},
+		{"flac", ".flac", pad("fLaC\x00\x00\x00\x22", 16), true},
+		{"flac wrong content", ".flac", pad("RIFF....WAVE", 16), false},
+		{"ogg", ".ogg", pad("OggS\x00\x02\x00\x00\x00\x00\x00\x00", 16), true},
+		{"opus in ogg container", ".opus", pad("OggS\x00\x02\x00\x00\x00\x00\x00\x00", 16), true},
+		{"ogg wrong content", ".ogg", pad("fLaC", 16), false},
+		{"unknown extension", ".xyz", pad("whatever", 16), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "in"+tt.ext)
+			if err := os.WriteFile(p, tt.content, 0o644); err != nil {
+				t.Fatalf("write source: %v", err)
+			}
+			kind, err := sniffSource(p)
+			if tt.wantOK {
+				if err != nil {
+					t.Fatalf("sniffSource: unexpected error: %v", err)
+				}
+				if kind.demuxer == "" {
+					t.Fatalf("sniffSource: empty demuxer")
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnsupportedInput) {
+				t.Fatalf("sniffSource: got %v, want ErrUnsupportedInput", err)
+			}
+		})
+	}
+}
