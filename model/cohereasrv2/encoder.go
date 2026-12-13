@@ -629,20 +629,31 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, scores []flo
 			}
 			softmaxSliceInPlace(sr)
 		}
-		// out += scores @ v_h. Iterate keys outermost so each val row
-		// (contiguous dim floats) is read once per score instead of striding
-		// by `stride` per output element.
+		// out += scores @ v_h as one NN GEMM per head. The arm64 kernel walks
+		// keys ascending with a single VFMLA accumulator per output element —
+		// the same fused op order as the scalar loop below (alpha=1.0 scales
+		// exactly) — so results are bit-identical. The scalar path remains as
+		// the fallback when the kernel rejects the shapes.
 		for r := 0; r < rows; r++ {
-			sr := scores[r*keys : (r+1)*keys]
 			or := dst[r*width+h*dim : r*width+h*dim+dim]
 			for d := range or {
 				or[d] = 0
 			}
-			for j := 0; j < keys; j++ {
-				s := sr[j]
-				vr := val[j*stride+kv : j*stride+kv+dim]
-				for d := 0; d < dim; d++ {
-					or[d] += s * vr[d]
+		}
+		if rows > 0 && keys > 0 {
+			cEnd := (rows-1)*width + h*dim + dim
+			bEnd := kv + (keys-1)*stride + dim
+			if !simd.SgemmNNTo(dst[h*dim:cEnd], scores[:rows*keys], val[kv:bEnd], rows, dim, keys, 1, keys, stride, width) {
+				for r := 0; r < rows; r++ {
+					sr := scores[r*keys : (r+1)*keys]
+					or := dst[r*width+h*dim : r*width+h*dim+dim]
+					for j := 0; j < keys; j++ {
+						s := sr[j]
+						vr := val[j*stride+kv : j*stride+kv+dim]
+						for d := 0; d < dim; d++ {
+							or[d] += s * vr[d]
+						}
+					}
 				}
 			}
 		}
