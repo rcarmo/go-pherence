@@ -102,7 +102,9 @@ Progress checklist:
         different kernel, an untouched code path (encoder FF prepacked GEMM,
         k=1280/n=3840). **8 subsequent runs clean** (3 + 5 stress); dmesg shows
         no EDAC/mCE/hardware errors. Same profile: one-off, unreproducible,
-        arm64 asm GEMM kernel, parallel-worker load. Still not understood;
+        arm64 asm GEMM kernel, parallel-worker load. **3 further stress runs at
+        12 workers** (fb3f727e worker scaling — more concurrent
+        `gebpMicroKernel` calls): no recurrence. Still not understood;
         keep watching — if it returns a 3rd time, build a stress harness and
         catch it under delve with the exact buffer addresses. Not a blocker.
 
@@ -121,6 +123,13 @@ after every optimization step:
 | encode (35 s segment) | — | 44.9 s | **37.2 s** (−17%) |
 | decode (35 s segment) | — | 19.0 s mean | 17.9 s mean (noisy) |
 | wall (35 s segment) | — | ~63 s | **~54 s** (−14%) |
+
+**Pending idle-machine A/B** for `7f96d936..404aa6e4` (dotRowsx4, head-major
+KV, worker scaling, SiLU epilogues): an external llama-server consumes ~5 of
+the 12 cores, drowning single-run deltas. The one clean signal so far —
+same-binary `GOMAXPROCS=12` vs `4` under load — confirms worker scaling wins
+encode by ~14 s (all 4 rounds). Re-run `/tmp/parity_check.sh`-gated timing
+(`atp-35s.wav`, `-json`, alternating rounds, medians) when the box is quiet.
 
 Target CPU: CIX P1 (ARMv9, 12 cores). ISA: baseline A64/NEON (the Go plan9
 assembler emits no SVE; existing repo kernels are NEON). All assembly lives in
@@ -148,6 +157,16 @@ APIs with scalar fallbacks.
    warm-cache benches but regressed end-to-end (L3/bandwidth contention when
    each GEMM streams a different 163 MB weight matrix). Lesson: verify GEMM
    changes end-to-end, not just in microbenches.
+   **Update (fb3f727e, 2026-12-13)**: cap revisited once attend-NN +
+   head-major KV + dotRowsx4 had reshaped the encode path. Workers now scale
+   to GOMAXPROCS throttled to ~8M MACs each (work>>23; checked arithmetic;
+   column partitioning is bit-exact at any worker count). Same-binary A/B
+   under external llama-server load (4 alternating rounds, GOMAXPROCS=12 vs
+   4): the 12-worker encode won **all 4 rounds** (medians ~71.6 s vs
+   ~85.7 s) — the old regression did not reproduce in the current regime.
+   Side observation: decode ran ~1.5 s faster at GOMAXPROCS=4 under load
+   (decode-GEMV spawn churn) — open follow-up; idle-machine confirmation
+   still pending.
 
 3. **RoPE tables** — `buildRoPETable(maxPos, headDim)` precomputes
    cos/sin pairs at load (`m.ropeEnc` 512×80, `m.ropeDec` 1024×64) using the
@@ -199,6 +218,41 @@ APIs with scalar fallbacks.
    flat via `gemmRowsParallelDots` (small decode shapes miss the rows≥256
    gating) + ~20% scheduler churn from per-GEMV worker spawns.
 
+9. **arm64 NEON `dotRowsx4`** (`7f96d936`) — the 4-row dot kernel existed
+   only on amd64 (`HasDotRowsx4SIMD` was dead); arm64 fell back to scalar.
+   New `dotrowsx4_arm64.s`: four interleaved rows sharing each x chunk load
+   across 8 independent VFMLA chains (V0–V7), op order reproducing `sdotAsm`
+   exactly — bit-identical vs 4× `Sdot` over 43 `cols` shapes. Decode GEMV
+   (batch=1) now routes through `gemvRowsDense` (8/4/1-row multi-chain
+   kernels). Unit tests + 8/8 parity + `TestDecoderSequences` green; the
+   end-to-end A/B was deferred (machine contended) — re-measure when idle.
+
+10. **Head-major cross-attention KV** (`a418d483`) — decode `SgemmNN`+`SgemmNT`
+    (~30% of decode CPU) ran far below kernel rate: row-major `[t][1024]`
+    `audioKey`/`audioVal` made each head read 512 B of every 4 KB — TLB
+    thrash, no prefetch once the session left L2. `TestZZAttLayoutBench`:
+    row-major collapses to 1.48 GB/s under a 7 MB round-robin working set vs
+    **21.6 GB/s head-major `[8][t][128]` — 14.6×**. `attend` grows a
+    `headMajor` flag (per-layout `kBase`/`vBase`/`rowStride`/`off`); self-attn
+    keeps row-major, cross-attn passes true; `encodeAudio` transposes the
+    projected cross K/V once per session (`transposeHeadMajor`, pure data
+    movement). Same logical values, kernels still walk keys ascending with
+    one accumulator per output element → bit-identical; 8/8 parity +
+    35/35 tokens. Decode wall benefit pending clean measurement.
+
+11. **Prepacked-parallel worker scaling** (`fb3f727e`) — see item 2 update:
+    hard 4-cap replaced by work-proportional GOMAXPROCS scaling; encode won
+    all 4 under-load A/B rounds (~14 s), 3× SIGBUS stress runs clean.
+
+12. **SIMD SiLU epilogues** (`404aa6e4`) — conv0 (~18M scalar f64 exp per
+    35 s encode, inside the conv loop) and the pointwise act epilogue now
+    finish rows first, then run a chunked `siluInPlace` pass (negate →
+    `ExpF32To` → divide over a 4K stack scratch — the depthwiseSilu /
+    SiLUMulExpTo op order) with the `siluF32` reciprocal form as scalar
+    fallback; pointwise bias via `addBiasInPlace` (row-tiled VecAdd).
+    8/8 parity + 35/35 tokens. `math.archExp` (~1.2 s in the encode profile)
+    should mostly vanish on re-profile.
+
 ### Remaining (performance only; Go == C byte-exact on all 3 fixtures)
 
 **Fixture-parity nuance (verified post-repair):** Go reproduces the **C
@@ -214,8 +268,14 @@ C oracle. So "byte-exact" below means **vs the C reference**.
 - ~~`attend` scores@v is scalar~~ — **done** (item 8, `a2bc1f95`): routed
   through `simd.SgemmNNTo`, bit-identical (same fused-FMA op order), encode
   −17%.
-- arm64 `siluFinish` scalar (<0.12 s); `dotrowsx4/8_arm64` absent (off hot path).
-- GEMM worker cap 4 is the end-to-end optimum on this 12-core part.
+- arm64 `siluFinish` scalar (<0.12 s). ~~`dotrowsx4/8_arm64` absent~~ —
+  `dotRowsx4` arm64 NEON landed (`7f96d936`, bit-identical to 4× `Sdot`,
+  43 col shapes); decode GEMV batch=1 routes through `gemvRowsDense`.
+- ~~GEMM worker cap 4 is the end-to-end optimum~~ — removed (`fb3f727e`):
+  work-proportional scaling to GOMAXPROCS; won all 4 under-load A/B rounds
+  on encode (~14 s median). **Pending**: idle-machine confirmation + the
+  decode-side worker cap question (GOMAXPROCS=4 ran decode ~1.5 s faster
+  under load).
 - Decode GEMV path: `gemmRowsParallelDots`/`sdotAsm` dominate (49% flat);
   small decode shapes miss the `rows>=256` parallel gating and pay
   goroutine-spawn churn per call — a persistent worker pool or a
