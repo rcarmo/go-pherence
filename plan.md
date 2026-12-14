@@ -1,6 +1,6 @@
 # go-pherence — Cohere Transcribe 2.0 (ASR v2, 2B) native Go port
 
-## CURRENT: model repaired, parity verified — SIGBUS non-reproducing; cleanup left
+## CURRENT: parity verified; idle A/B done — 1.64× wall on atp-35s; GEMM worker cap fixed at 8
 
 Go's transcripts were garbage on the fixtures AND real audio while the C
 reference degraded only to a fragment. **Root cause: corrupt model weights
@@ -114,22 +114,24 @@ The port matches the C reference (antirez/cohere-asr.c @ 41d2e04) **exactly** on
 all three fixtures (en_us, ja_jp, de_de) — byte-identical transcripts, reverified
 after every optimization step:
 
-| phase | before | after | after attend-NN (a2bc1f95) |
+| phase | before | after SIMD pass | idle + cap8 (`0f66bac8`) |
 |---|---|---|---|
 | model load | 4.9 s | **2.5 s** | 2.5 s |
-| encode (10 s audio) | 14.6 s | **~7.8 s** | ~7.8 s |
-| decode (35–57 tokens) | 7.1 s | **1.5–2.7 s** | unchanged (noisy) |
-| wall (en_us) | ~36 s | **~12.5 s** | ~12.5 s |
-| encode (35 s segment) | — | 44.9 s | **37.2 s** (−17%) |
-| decode (35 s segment) | — | 19.0 s mean | 17.9 s mean (noisy) |
-| wall (35 s segment) | — | ~63 s | **~54 s** (−14%) |
+| encode (10 s audio) | 14.6 s | ~7.8 s | **4.1–4.2 s** |
+| decode (35–57 tokens) | 7.1 s | 1.5–2.7 s | **1.6 s** |
+| wall (en_us) | ~36 s | ~12.5 s | **~8.3 s** (derived: 2.5+4.2+1.6) |
+| encode (35 s segment) | — | 37.2 s | **25.0 s** |
+| decode (35 s segment) | — | 17.9 s mean | **8.2 s** |
+| wall (35 s segment) | — | ~54 s | **36.4 s** |
 
-**Pending idle-machine A/B** for `7f96d936..404aa6e4` (dotRowsx4, head-major
-KV, worker scaling, SiLU epilogues): an external llama-server consumes ~5 of
-the 12 cores, drowning single-run deltas. The one clean signal so far —
-same-binary `GOMAXPROCS=12` vs `4` under load — confirms worker scaling wins
-encode by ~14 s (all 4 rounds). Re-run `/tmp/parity_check.sh`-gated timing
-(`atp-35s.wav`, `-json`, alternating rounds, medians) when the box is quiet.
+**Idle-machine A/B complete** (6 alternating rounds, GP=12, medians): cap8
+HEAD vs pre-stack `386193bc` on atp-35s — **wall 36.4 s vs 59.9 s (1.64×)**,
+encode 25.0 vs 36.6 s (1.46×), decode 8.2 vs 20.2 s (2.46×, the dotRowsx4
+GEMV win). The earlier under-load "worker scaling wins ~14 s" signal was
+confounded; a clean GOMAXPROCS sweep exposed a hard cliff at 9 GEMM workers
+(see Remaining). Remaining open timing question: the decode-side worker cap
+(the last GP=4-vs-12 decode check hit a llama-server wake at 203% CPU and was
+discarded — needs another quiet window).
 
 Target CPU: CIX P1 (ARMv9, 12 cores). ISA: baseline A64/NEON (the Go plan9
 assembler emits no SVE; existing repo kernels are NEON). All assembly lives in
@@ -346,11 +348,18 @@ C oracle. So "byte-exact" below means **vs the C reference**.
   ~~`dotrowsx4/8_arm64` absent~~ — `dotRowsx4` arm64 NEON landed
   (`7f96d936`, bit-identical to 4× `Sdot`, 43 col shapes); decode GEMV
   batch=1 routes through `gemvRowsDense`.
-- ~~GEMM worker cap 4 is the end-to-end optimum~~ — removed (`fb3f727e`):
-  work-proportional scaling to GOMAXPROCS; won all 4 under-load A/B rounds
-  on encode (~14 s median). **Pending**: idle-machine confirmation + the
-  decode-side worker cap question (GOMAXPROCS=4 ran decode ~1.5 s faster
-  under load).
+- ~~GEMM worker cap 4 is the end-to-end optimum~~ — removed (`fb3f727e`),
+  then **restored in capped form** (`0f66bac8`). Idle-machine GOMAXPROCS
+  sweep on en_us (encoder t=250): encode scales 4→8 workers (5.2→3.7 s) but
+  **collapses at 9** (8.1 s at 9, 12.6 s at 12 — 2.4× worse than the old cap
+  of 4). Every prepacked-parallel call ends in a `wg.Wait` barrier, so once
+  workers exceed what the box quietly holds, one preempted worker is tail
+  latency repeated across all ~144 GEMM calls per encode; the under-load
+  "12 wins" A/B that justified `fb3f727e` was confounded. **Cap 8** (the
+  observed optimum, safely below the cliff): en_us encode at GP=12
+  12.4→4.1–4.2 s; atp-35s idle A/B above. Note the cliff was measured at
+  t=250 — whether it moves with t or with background load is untested.
+  Decode-side worker cap still open (last check confounded by a llama wake).
 - Decode is **DRAM-bandwidth-bound**: ~600 MB of decoder weights stream
   per token (~100 GB per 169-token pass); the re-profile's `dotRowsx4Asm`
   67% is memory-stall time, not compute — kernel tuning there is
