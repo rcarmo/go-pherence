@@ -253,6 +253,44 @@ APIs with scalar fallbacks.
     8/8 parity + 35/35 tokens. `math.archExp` (~1.2 s in the encode profile)
     should mostly vanish on re-profile.
 
+13. **NEON RMSNorm on the hot path** (`49030ece`) — `rmsNormInto` (used by
+    both `rmsNormRows` and `headNormRows`) was a scalar float64
+    sum-of-squares loop: 1.5 s CPU, ~36 ns/element over ~42M elements. It
+    now stages through `dst` (the runtime kernel is in-place; the residual
+    stream must not be clobbered) and calls `simd.RMSNormTo` — the arm64
+    kernel is 8-wide FMA + 4-wide apply, accumulating in float32, the same
+    class as the C reference's CPU NORM (`cpu.c:293`: `float s; s += z*z;
+    1/sqrtf`) with the same `(x*invRMS)*w` op order — arguably closer to
+    the oracle than the f64 scalar it replaces. Scalar f64 loop kept as
+    fallback. Op-form change: 8/8 parity + 35/35 tokens. `math.archExp`
+    vanished from the re-profile as predicted.
+
+14. **Head-parallel `attend`** (`93bba302`) — the per-head attention GEMMs
+    ran serially on the calling goroutine: `sgemmNT` scores 4.15 s +
+    scores@v 2.49 s of single-thread wall at only 1.5–3.6 GF/s (small
+    k=128 shapes). Heads are fully independent (head-local q/k/v slices,
+    dst columns, causal mask, softmax); `attend` now runs a per-head
+    closure over 8 scores windows (`sc.scores` grows to 8·t·t; serial
+    callers with smaller buffers keep reusing the single window — the
+    parallel path only runs when all 8 fit). Dispatches to
+    min(8, GOMAXPROCS) workers when per-head work is ≥1M MACs; encoder
+    self-attn (23M MACs/head at t=425) qualifies, decode GEMV-shaped calls
+    (54K) stay serial. Bit-identical at any worker count (one writer per
+    head, same kernel sequence). A/B vs the pre-change binary (4
+    alternating rounds under load): encode 72.9 → 69.3 s mean, new wins
+    all 4 rounds; real wall 89.3 → 85.8 s.
+
+15. **arm64 NEON `siluFinish`** (`870504cc`) — SiLUMulExpTo's finishing
+    stage (`dst = (gate/(1+exp))*up`) was a scalar loop on arm64: 0.83 s
+    CPU over 78M elements. New `silu_finish_arm64.s` does 4 lanes/iteration
+    with raw FADD/FDIV/FMUL encodings (the plan9 assembler has no .4S
+    mnemonics for these); all three loads complete before the store, so the
+    SiLUMulExpTo aliasing contract holds. **Bit-identical by construction**
+    (IEEE correctly-rounded ops) — `TestSiLUFinishBitwiseAndAliases`
+    passes unmodified. Asm gotchas: a missing `#include "textflag.h"`
+    makes `NOSPLIT` parse as an operand symbol, and the familiar missing
+    trailing newline (unexpected EOF — third occurrence of that trap).
+
 ### Remaining (performance only; Go == C byte-exact on all 3 fixtures)
 
 **Fixture-parity nuance (verified post-repair):** Go reproduces the **C
@@ -268,18 +306,37 @@ C oracle. So "byte-exact" below means **vs the C reference**.
 - ~~`attend` scores@v is scalar~~ — **done** (item 8, `a2bc1f95`): routed
   through `simd.SgemmNNTo`, bit-identical (same fused-FMA op order), encode
   −17%.
-- arm64 `siluFinish` scalar (<0.12 s). ~~`dotrowsx4/8_arm64` absent~~ —
-  `dotRowsx4` arm64 NEON landed (`7f96d936`, bit-identical to 4× `Sdot`,
-  43 col shapes); decode GEMV batch=1 routes through `gemvRowsDense`.
+- ~~arm64 `siluFinish` scalar~~ — NEON landed (`870504cc`, bit-identical).
+  ~~`dotrowsx4/8_arm64` absent~~ — `dotRowsx4` arm64 NEON landed
+  (`7f96d936`, bit-identical to 4× `Sdot`, 43 col shapes); decode GEMV
+  batch=1 routes through `gemvRowsDense`.
 - ~~GEMM worker cap 4 is the end-to-end optimum~~ — removed (`fb3f727e`):
   work-proportional scaling to GOMAXPROCS; won all 4 under-load A/B rounds
   on encode (~14 s median). **Pending**: idle-machine confirmation + the
   decode-side worker cap question (GOMAXPROCS=4 ran decode ~1.5 s faster
   under load).
-- Decode GEMV path: `gemmRowsParallelDots`/`sdotAsm` dominate (49% flat);
-  small decode shapes miss the `rows>=256` parallel gating and pay
-  goroutine-spawn churn per call — a persistent worker pool or a
-  small-shape GEMV kernel is the next decode lever.
+- Decode is **DRAM-bandwidth-bound**: ~600 MB of decoder weights stream
+  per token (~100 GB per 169-token pass); the re-profile's `dotRowsx4Asm`
+  67% is memory-stall time, not compute — kernel tuning there is
+  pointless. Under load, GOMAXPROCS=4 decode ran ~1.5 s faster than 12
+  (less spawn churn for the same bandwidth); the idle-machine decode
+  worker-cap question stays open. Scheduler overhead is now ~8.5%
+  (futex/findRunnable/mcall) — a persistent worker pool would address it
+  if it ever matters.
+- **GLU exp stage is fallback-bound by design**: in-situ 19.9 ns/exp
+  matches a bench at gate sigma≈30, where ~29% of values exceed the
+  kernel's |x|≤32 precision gate and take the scalar f64 `expF32Scalar`
+  path (~45 ns). Chunked small-scratch `SiLUMulExpTo` was benched and
+  **rejected**: 0.84–1.71× (load-dependent, no consistent win) and *not*
+  bit-identical — `expF32To` segments in-range runs per call, so chunk
+  boundaries can split runs below the 8-element kernel threshold (105/16
+  mismatches at sigma 10/30). Widening the gate needs subnormal handling
+  + precision re-verification: parity risk for ~1 s — skipped.
+- `gebpMicroKernel` rewrite (8×32 register block, ~78% FMA density vs the
+  current ~59%) is the largest remaining encode lever (87.6% of encode
+  CPU) but needs idle-machine A/B to validate through this box's noise —
+  deferred. `conv2d`/`depthwiseSilu` scalar conv stages (~1.9 s) are the
+  next NEON candidate after that.
 - arm64 `SgemmNN` kernel is a rank-1 broadcast formulation (~11.7 GF/s vs
   44–101 GF/s for the prepacked GEBP path); a register-blocked rewrite is the
   larger attention win if attend ever matters again at scale.
