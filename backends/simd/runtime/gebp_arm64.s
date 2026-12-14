@@ -8,9 +8,17 @@
 // FMUL/FADD vectors encoded via WORD macros (not in Go's arm64 asm).
 // FMUL Vd.4S, Vn.4S, Vm.4S: 0x6e20dc00 | (Vm<<16) | (Vn<<5) | Vd
 // FADD Vd.4S, Vn.4S, Vm.4S: 0x4e20d400 | (Vm<<16) | (Vn<<5) | Vd
+//
+// The k-loop uses LD1R { Vd.4S }, [Rn], #4 (load one element, replicate to
+// all four lanes, post-index) instead of FMOVS+VDUP+ADD: one LSU op per row
+// instead of a scalar-load→vector-duplicate dependency chain, so the 16 VFMLA
+// of each iteration issue back-to-back. Encoded via WORD (plan9 asm has no
+// LD1R); llvm-mc ground truth: ld1r {v20.4s}, [x6], #4 = 0x4DDFC8D4, with
+// bits[9:0] = (Rn<<5)|Rd and the imm9/post-index fields fixed for #4.
 
 #define FMUL_V20(vn, vd)       WORD $(0x6e34dc00 | ((vn)<<5) | (vd))
 #define VFADD(vm, vn, vd)      WORD $(0x4e20d400 | ((vm)<<16) | ((vn)<<5) | (vd))
+#define LD1R_S4(vd, rn)        WORD $(0x4DDFC800 | ((rn)<<5) | ((vd)))
 
 TEXT ·gebpMicroKernel(SB), NOSPLIT, $16-56
     MOVD    k+0(FP), R0
@@ -53,38 +61,30 @@ TEXT ·gebpMicroKernel(SB), NOSPLIT, $16-56
 kloop:
     VLD1.P  64(R3), [V16.S4, V17.S4, V18.S4, V19.S4]
 
-    FMOVS   (R6), F20
-    VDUP    V20.S[0], V20.S4
+    LD1R_S4(20, 6)
+    LD1R_S4(21, 7)
+    LD1R_S4(22, 8)
+    LD1R_S4(23, 9)
+
     VFMLA   V20.S4, V16.S4, V0.S4
     VFMLA   V20.S4, V17.S4, V1.S4
     VFMLA   V20.S4, V18.S4, V2.S4
     VFMLA   V20.S4, V19.S4, V3.S4
 
-    FMOVS   (R7), F20
-    VDUP    V20.S[0], V20.S4
-    VFMLA   V20.S4, V16.S4, V4.S4
-    VFMLA   V20.S4, V17.S4, V5.S4
-    VFMLA   V20.S4, V18.S4, V6.S4
-    VFMLA   V20.S4, V19.S4, V7.S4
+    VFMLA   V21.S4, V16.S4, V4.S4
+    VFMLA   V21.S4, V17.S4, V5.S4
+    VFMLA   V21.S4, V18.S4, V6.S4
+    VFMLA   V21.S4, V19.S4, V7.S4
 
-    FMOVS   (R8), F20
-    VDUP    V20.S[0], V20.S4
-    VFMLA   V20.S4, V16.S4, V8.S4
-    VFMLA   V20.S4, V17.S4, V9.S4
-    VFMLA   V20.S4, V18.S4, V10.S4
-    VFMLA   V20.S4, V19.S4, V11.S4
+    VFMLA   V22.S4, V16.S4, V8.S4
+    VFMLA   V22.S4, V17.S4, V9.S4
+    VFMLA   V22.S4, V18.S4, V10.S4
+    VFMLA   V22.S4, V19.S4, V11.S4
 
-    FMOVS   (R9), F20
-    VDUP    V20.S[0], V20.S4
-    VFMLA   V20.S4, V16.S4, V12.S4
-    VFMLA   V20.S4, V17.S4, V13.S4
-    VFMLA   V20.S4, V18.S4, V14.S4
-    VFMLA   V20.S4, V19.S4, V15.S4
-
-    ADD     $4, R6
-    ADD     $4, R7
-    ADD     $4, R8
-    ADD     $4, R9
+    VFMLA   V23.S4, V16.S4, V12.S4
+    VFMLA   V23.S4, V17.S4, V13.S4
+    VFMLA   V23.S4, V18.S4, V14.S4
+    VFMLA   V23.S4, V19.S4, V15.S4
 
     SUB     $1, R0, R0
     CBNZ    R0, kloop
