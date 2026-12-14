@@ -310,6 +310,23 @@ APIs with scalar fallbacks.
     `depthwiseSilu`: **1.13 s → 0.08 s cum** in the encode profile (14×);
     parity 8/8, `TestDecoderSequences` green.
 
+17. **Packed GEBP for attention QK^T** — the scores GEMM (`sgemmNT` ←
+    `attend`) ran through the unpacked blocked-FMA `SgemmNT`: 11.1 GFLOP
+    in 8.15 CPU-s (1.4 GF/CPU-s, ~8× below the in-situ packed rate)
+    because Q/K are activations and were never load-time packed.
+    `sgemmNT` now takes an optional per-head packed B-panel buffer: the
+    encoder scratch carries `packedK` ([8][floor(t/16)·160·16]), each
+    head packs its strided K_h view via `PackSgemmNTWeightsInto` (one
+    O(n·k) pass, +0.1 CPU-s total) and runs `SgemmNTPrepackedTo` (M/N
+    tails fall back internally; the beta=1 accumulate is covered by the
+    existing clear). Decoder passes nil (m=1 hits the internal fallback
+    anyway). The packed and unpacked kernels accumulate k in different
+    orders, so scores differ by up to 2.7e-05 (a few ulp, ~86% of
+    elements) while the 8-check parity suite stays byte-identical (same
+    robustness class as the FF GEBP path, packed since the first SIMD
+    pass). Encode profile: `SgemmNT` 9.5 → 2.0 CPU-s (tails + fallback
+    remain); wall-clock A/B pending the idle window.
+
 ### Remaining (performance only; Go == C byte-exact on all 3 fixtures)
 
 **Fixture-parity nuance (verified post-repair):** Go reproduces the **C

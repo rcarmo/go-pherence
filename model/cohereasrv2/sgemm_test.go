@@ -11,7 +11,7 @@ func TestSgemmNTOverwrite(t *testing.T) {
 	a := []float32{1, 2, 3, 4}         // 2x2
 	b := []float32{1, 0, 0, 1}         // 2x2 identity
 	c := []float32{100, 100, 100, 100} // pre-filled garbage
-	sgemmNT(c, a, b, 2, 2, 2, 1, 2, 2, 2, 0, 0)
+	sgemmNT(c, a, b, 2, 2, 2, 1, 2, 2, 2, 0, 0, nil)
 	want := []float32{1, 2, 3, 4} // a @ I == a; garbage must be gone
 	for i := range want {
 		if c[i] != want[i] {

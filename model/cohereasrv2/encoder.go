@@ -25,6 +25,10 @@ type encoderScratch struct {
 	val    []float32
 	att    []float32 // [rows][8*dim]
 	scores []float32 // [8][rows*keys] per-head windows
+	// packedK holds the per-head packed B panels for the attention QK^T
+	// GEMM: [8][floor(keys/16)*dim*16]. Q and K are activations, so the
+	// panels are repacked per call rather than at load time.
+	packedK []float32
 	// siluScratch backs the exp(-x) temporary in SiLUMulExpTo.
 	siluScratch []float32
 	// ropeT points at the model's encoder rotary table (nil disables RoPE).
@@ -56,6 +60,7 @@ func (sc *encoderScratch) ensure(frames, t int) {
 	} else {
 		sc.scores = sc.scores[:8*t*t]
 	}
+	need(&sc.packedK, 8*((t/16)*EncHeadDim*16))
 	need(&sc.siluScratch, t*EncInter)
 }
 
@@ -358,7 +363,7 @@ func (l encLayer) run(sc *encoderScratch, t int) {
 	gemmRowsP(sc.val[:t*w], sc.z[:t*w], l.self.vW, l.self.vP, t, w, w)
 	headNormRows(sc.q[:t*w], l.self.qN, t, EncHeadDim, EncHeads, 0, sc.ropeT)
 	headNormRows(sc.k[:t*w], l.self.kN, t, EncHeadDim, EncHeads, 0, sc.ropeT)
-	attend(sc.att[:t*w], sc.q[:t*w], sc.k[:t*w], sc.val[:t*w], t, t, EncHeadDim, 8, false, sc.scores)
+	attend(sc.att[:t*w], sc.q[:t*w], sc.k[:t*w], sc.val[:t*w], t, t, EncHeadDim, 8, false, sc.scores, sc.packedK)
 	gemmRowsP(sc.z[:t*w], sc.att[:t*w], l.self.outW, l.self.outP, t, w, w)
 	biasResidualAdd(sc.x[:t*w], sc.z[:t*w], l.self.outB, t, w)
 	// Conv module.
@@ -683,10 +688,11 @@ func applyRoPEInPlace(x []float32, pos, dim int) {
 // leaves L2 while head-major streams ~22 GB/s. Both layouts hold the same
 // logical values and the kernels walk keys ascending either way, so results
 // are bit-identical.
-func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bool, scores []float32) {
+func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bool, scores []float32, packed []float32) {
 	alpha := float32(1 / math.Sqrt(float64(dim)))
 	width := dim * 8
 	stride := kvheads * dim
+	phs := (keys / 16) * dim * 16 // packed B floats per head window
 	// Each head is independent: head-local q/k/v slices, head-local dst
 	// columns, and its own scores window. Heads run in parallel when the
 	// per-head work dwarfs spawn cost and the buffer holds 8 windows;
@@ -710,8 +716,13 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bo
 			rowStride = dim
 			off = 0
 		}
-		// scores = q_h @ k_h^T
-		sgemmNT(sc, q, kBase, rows, keys, dim, alpha, width, rowStride, keys, h*dim, off)
+		// scores = q_h @ k_h^T — through the packed GEBP kernel when the
+		// caller supplied room for this head's packed B panels.
+		var pk []float32
+		if phs > 0 && len(packed) >= 8*phs {
+			pk = packed[h*phs : (h+1)*phs]
+		}
+		sgemmNT(sc, q, kBase, rows, keys, dim, alpha, width, rowStride, keys, h*dim, off, pk)
 		// causal mask + softmax per row
 		for r := 0; r < rows; r++ {
 			sr := sc[r*keys : (r+1)*keys]
@@ -780,7 +791,7 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bo
 }
 
 // sgemmNT computes c[m,n] = alpha * a[m,k] @ b[n,k]^T with row strides.
-func sgemmNT(c, a, b []float32, m, n, k int, alpha float32, lda, ldb, ldc int, aOff, bOff int) {
+func sgemmNT(c, a, b []float32, m, n, k int, alpha float32, lda, ldb, ldc int, aOff, bOff int, packed []float32) {
 	// The reference GEMM overwrites its output (beta=0), but simd.SgemmNTTo
 	// accumulates into c (the arm64 kernel VFMLAs onto the loaded C tile). Our
 	// callers reuse their destination buffers (attention scores across heads,
@@ -788,7 +799,21 @@ func sgemmNT(c, a, b []float32, m, n, k int, alpha float32, lda, ldb, ldc int, a
 	clear(c[:m*ldc])
 	aEnd := aOff + (m-1)*lda + k
 	bEnd := bOff + (n-1)*ldb + k
-	if simd.SgemmNTTo(c[:m*ldc], a[aOff:aEnd], b[bOff:bEnd], m, n, k, alpha, lda, ldb, ldc) {
+	as := a[aOff:aEnd]
+	bs := b[bOff:bEnd]
+	// Large NT GEMMs go through the packed GEBP kernel when the caller
+	// supplied room for per-call packed B panels: packing the activation
+	// operand costs one O(n*k) pass and buys the 4x16 register-blocked
+	// kernel over the blocked-FMA path. SgemmNTPrepackedTo accumulates
+	// (beta=1) exactly like SgemmNTTo, so the clear above covers it, and
+	// it falls back internally for the M/N tails and unsupported shapes.
+	if packed != nil && simd.HasSgemmAsm && m >= 6 && n >= 16 {
+		if _, err := simd.PackSgemmNTWeightsInto(bs, n, k, ldb, packed); err == nil &&
+			simd.SgemmNTPrepackedTo(c[:m*ldc], as, bs, packed, m, n, k, alpha, lda, ldb, ldc) {
+			return
+		}
+	}
+	if simd.SgemmNTTo(c[:m*ldc], as, bs, m, n, k, alpha, lda, ldb, ldc) {
 		return
 	}
 	for i := 0; i < m; i++ {

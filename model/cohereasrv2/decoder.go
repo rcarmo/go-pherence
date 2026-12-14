@@ -70,7 +70,7 @@ func (m *Model) decodeStep(d *decoderState, s *session, tokens []int, pos, rows 
 		copy(cacheKey[pos*KVHidden:(pos+rows)*KVHidden], d.k[:rows*KVHidden])
 		copy(cacheVal[pos*KVHidden:(pos+rows)*KVHidden], d.val[:rows*KVHidden])
 		scratch := d.scores[i*MaxNewLimit*MaxNewLimit : (i+1)*MaxNewLimit*MaxNewLimit]
-		attend(d.att[:rows*w], d.q[:rows*w], cacheKey, cacheVal, rows, pos+rows, 128, 4, false, scratch)
+		attend(d.att[:rows*w], d.q[:rows*w], cacheKey, cacheVal, rows, pos+rows, 128, 4, false, scratch, nil)
 		gemmRows(d.z[:rows*w], d.att[:rows*w], l.selfOW, rows, w, w)
 		biasResidualAdd(d.x[:rows*w], d.z[:rows*w], nil, rows, w)
 		// Cross-attention over the encoder session.
@@ -79,7 +79,7 @@ func (m *Model) decodeStep(d *decoderState, s *session, tokens []int, pos, rows 
 		headNormRows(d.q[:rows*w], l.crossQN, rows, 128, 8, 0, nil)
 		// Cross-attention K/V are head-major: contiguous per head, ~15x the
 		// effective bandwidth of the old row-major layout under cold cache.
-		attend(d.att[:rows*w], d.q[:rows*w], s.audioKey[i], s.audioVal[i], rows, s.t, 128, 8, true, scratch)
+		attend(d.att[:rows*w], d.q[:rows*w], s.audioKey[i], s.audioVal[i], rows, s.t, 128, 8, true, scratch, nil)
 		gemmRows(d.z[:rows*w], d.att[:rows*w], l.crossOW, rows, w, w)
 		biasResidualAdd(d.x[:rows*w], d.z[:rows*w], nil, rows, w)
 		// FFN (no biases, full residual).
