@@ -3,6 +3,8 @@ package cohereasrv2
 import (
 	"fmt"
 	"math"
+	"runtime"
+	"sync"
 
 	simd "github.com/rcarmo/go-pherence/backends/simd/runtime"
 )
@@ -22,7 +24,7 @@ type encoderScratch struct {
 	k      []float32
 	val    []float32
 	att    []float32 // [rows][8*dim]
-	scores []float32 // [rows*keys] per head
+	scores []float32 // [8][rows*keys] per-head windows
 	// siluScratch backs the exp(-x) temporary in SiLUMulExpTo.
 	siluScratch []float32
 	// ropeT points at the model's encoder rotary table (nil disables RoPE).
@@ -49,10 +51,10 @@ func (sc *encoderScratch) ensure(frames, t int) {
 	need(&sc.k, t*EncHidden)
 	need(&sc.val, t*EncHidden)
 	need(&sc.att, t*EncHidden)
-	if cap(sc.scores) < t*t {
-		sc.scores = make([]float32, t*t)
+	if cap(sc.scores) < 8*t*t {
+		sc.scores = make([]float32, 8*t*t)
 	} else {
-		sc.scores = sc.scores[:t*t]
+		sc.scores = sc.scores[:8*t*t]
 	}
 	need(&sc.siluScratch, t*EncInter)
 }
@@ -648,7 +650,16 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bo
 	alpha := float32(1 / math.Sqrt(float64(dim)))
 	width := dim * 8
 	stride := kvheads * dim
-	for h := 0; h < 8; h++ {
+	// Each head is independent: head-local q/k/v slices, head-local dst
+	// columns, and its own scores window. Heads run in parallel when the
+	// per-head work dwarfs spawn cost and the buffer holds 8 windows;
+	// results are bit-identical at any worker count because each head's
+	// output is written by exactly one worker with the same kernel sequence.
+	attendHead := func(h int) {
+		sc := scores[:rows*keys]
+		if len(scores) >= 8*rows*keys {
+			sc = scores[h*rows*keys : (h+1)*rows*keys]
+		}
 		g := h * kvheads / 8 // KV head group for this query head
 		// Per-layout addressing of element (key j, group g, dim d):
 		//   row-major:  j*stride + g*dim + d
@@ -663,10 +674,10 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bo
 			off = 0
 		}
 		// scores = q_h @ k_h^T
-		sgemmNT(scores, q, kBase, rows, keys, dim, alpha, width, rowStride, keys, h*dim, off)
+		sgemmNT(sc, q, kBase, rows, keys, dim, alpha, width, rowStride, keys, h*dim, off)
 		// causal mask + softmax per row
 		for r := 0; r < rows; r++ {
-			sr := scores[r*keys : (r+1)*keys]
+			sr := sc[r*keys : (r+1)*keys]
 			if kvheads == 4 && rows > 1 {
 				for j := keys - rows + r + 1; j < keys; j++ {
 					sr[j] = float32(math.Inf(-1))
@@ -688,9 +699,9 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bo
 		if rows > 0 && keys > 0 {
 			cEnd := (rows-1)*width + h*dim + dim
 			bEnd := off + (keys-1)*rowStride + dim
-			if !simd.SgemmNNTo(dst[h*dim:cEnd], scores[:rows*keys], vBase[off:bEnd], rows, dim, keys, 1, keys, rowStride, width) {
+			if !simd.SgemmNNTo(dst[h*dim:cEnd], sc[:rows*keys], vBase[off:bEnd], rows, dim, keys, 1, keys, rowStride, width) {
 				for r := 0; r < rows; r++ {
-					sr := scores[r*keys : (r+1)*keys]
+					sr := sc[r*keys : (r+1)*keys]
 					or := dst[r*width+h*dim : r*width+h*dim+dim]
 					for j := 0; j < keys; j++ {
 						s := sr[j]
@@ -703,6 +714,32 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bo
 			}
 		}
 	}
+	nWorkers := 1
+	if rows*keys*dim >= 1<<20 && len(scores) >= 8*rows*keys && runtime.GOMAXPROCS(0) > 1 {
+		nWorkers = min(8, runtime.GOMAXPROCS(0))
+	}
+	if nWorkers <= 1 {
+		for h := 0; h < 8; h++ {
+			attendHead(h)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	per := (8 + nWorkers - 1) / nWorkers
+	for w := 0; w < nWorkers; w++ {
+		lo, hi := w*per, min((w+1)*per, 8)
+		if lo >= hi {
+			break
+		}
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			for h := lo; h < hi; h++ {
+				attendHead(h)
+			}
+		}(lo, hi)
+	}
+	wg.Wait()
 }
 
 // sgemmNT computes c[m,n] = alpha * a[m,k] @ b[n,k]^T with row strides.
