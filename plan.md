@@ -131,7 +131,9 @@ GEMV win). The earlier under-load "worker scaling wins ~14 s" signal was
 confounded; a clean GOMAXPROCS sweep exposed a hard cliff at 9 GEMM workers
 (see Remaining). Remaining open timing question: the decode-side worker cap
 (the last GP=4-vs-12 decode check hit a llama-server wake at 203% CPU and was
-discarded — needs another quiet window).
+discarded — needs another quiet window). Post-A/B: the LD1R k-loop (`ee0f20cb`)
+cuts en_us encode a further −9–11% (≈3.5 s under load); quiet-window numbers
+pending.
 
 Target CPU: CIX P1 (ARMv9, 12 cores). ISA: baseline A64/NEON (the Go plan9
 assembler emits no SVE; existing repo kernels are NEON). All assembly lives in
@@ -377,12 +379,21 @@ C oracle. So "byte-exact" below means **vs the C reference**.
   boundaries can split runs below the 8-element kernel threshold (105/16
   mismatches at sigma 10/30). Widening the gate needs subnormal handling
   + precision re-verification: parity risk for ~1 s — skipped.
-- `gebpMicroKernel` rewrite (8×32 register block, ~78% FMA density vs the
-  current ~59%) is the largest remaining encode lever (85.8% of encode
-  CPU) but needs idle-machine A/B to validate through this box's noise —
-  deferred. ~~`conv2d`/`depthwiseSilu` scalar conv stages (~1.9 s)~~ —
-  `depthwiseSilu` done (item 16, 14×); the scalar stride-2 3×3 `conv2d`
-  stages (0.82 s flat, subsample) are the remaining NEON candidate.
+- ~~`gebpMicroKernel` rewrite (8×32 register block, ~78% FMA density vs the
+  current ~59%) is the largest remaining encode lever~~ — **first step landed**
+  (`ee0f20cb`): the k-loop's `FMOVS`+`VDUP`+`ADD` broadcast chain is replaced
+  by `LD1R { Vd.4S }, [Rn], #4` (load-and-replicate + post-index; raw WORD via
+  llvm-mc ground truth — plan9 asm has no LD1R). Bit-identical by construction;
+  en_us encode −9–11% (5/5 alternating rounds, under llama noise) ≈ 12%
+  kernel-level. The gain fell short of the ~1.7× issue-density theory, so the
+  kernel is likely partially L2-B-panel-streaming bound (80 KB panel > 64 KB
+  L1). Remaining candidates, all needing quiet-window validation: MR=6 tile
+  (24 acc + 4 B + 2 A temps fits in 32 regs; more FMAs per B load), and
+  software-pipelined A broadcasts (prefetch next iteration's LD1Rs into the 4
+  spare registers to hide load latency).
+- ~~`conv2d`/`depthwiseSilu` scalar conv stages (~1.9 s)~~ — `depthwiseSilu`
+  done (item 16, 14×); the scalar stride-2 3×3 `conv2d` stages (0.82 s flat,
+  subsample; <1% of the current profile) are the remaining NEON candidate.
 - arm64 `SgemmNN` kernel is a rank-1 broadcast formulation (~11.7 GF/s vs
   44–101 GF/s for the prepacked GEBP path); a register-blocked rewrite is the
   larger attention win if attend ever matters again at scale.
