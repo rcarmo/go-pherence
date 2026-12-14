@@ -291,6 +291,25 @@ APIs with scalar fallbacks.
     makes `NOSPLIT` parse as an operand symbol, and the familiar missing
     trailing newline (unexpected EOF — third occurrence of that trap).
 
+16. **arm64 NEON depthwise conv + SiLU finish** — `depthwiseSilu`'s conv
+    stage (folded 9-tap SAME depthwise over `[t][width]` rows, `[width][9]`
+    checkpoint kernel) was scalar: 1.13 s CPU, dominated by the stride-9
+    kernel gather and per-element dependency chains. New
+    `conv_dw9_arm64.s` processes 32-channel blocks (8 × V.4S accumulators)
+    against a tap-major `kernT` (transposed into the caller's idle scratch),
+    with a counted tap loop over the edge-clamped `[lo, hi)` range and
+    post-index `VLD1.P` 4-register loads; the row pointers advance by `rb`
+    per tap (post-index covers the 128-byte block, `R13 = rb-128` the
+    remainder — width=32 initially masked the stride bug). New
+    `div_one_plus_arm64.s` does the SiLU finish `dst = dst/(1+exp)` in
+    place (4 lanes, raw FADD/FDIV encodings), replacing the scalar divide
+    loops in `depthwiseSilu` and `siluInPlace`. **Bit-identical**: VFMLA
+    fused tap accumulation matches the arm64 FMADDS contraction of the
+    scalar `s += a*b` (verified over 20 shapes by `TestConvDW9Bitwise`);
+    FADD/FDIV are IEEE correctly rounded (`TestSiLUFinishToBitwise`).
+    `depthwiseSilu`: **1.13 s → 0.08 s cum** in the encode profile (14×);
+    parity 8/8, `TestDecoderSequences` green.
+
 ### Remaining (performance only; Go == C byte-exact on all 3 fixtures)
 
 **Fixture-parity nuance (verified post-repair):** Go reproduces the **C
@@ -333,10 +352,11 @@ C oracle. So "byte-exact" below means **vs the C reference**.
   mismatches at sigma 10/30). Widening the gate needs subnormal handling
   + precision re-verification: parity risk for ~1 s — skipped.
 - `gebpMicroKernel` rewrite (8×32 register block, ~78% FMA density vs the
-  current ~59%) is the largest remaining encode lever (87.6% of encode
+  current ~59%) is the largest remaining encode lever (85.8% of encode
   CPU) but needs idle-machine A/B to validate through this box's noise —
-  deferred. `conv2d`/`depthwiseSilu` scalar conv stages (~1.9 s) are the
-  next NEON candidate after that.
+  deferred. ~~`conv2d`/`depthwiseSilu` scalar conv stages (~1.9 s)~~ —
+  `depthwiseSilu` done (item 16, 14×); the scalar stride-2 3×3 `conv2d`
+  stages (0.82 s flat, subsample) are the remaining NEON candidate.
 - arm64 `SgemmNN` kernel is a rank-1 broadcast formulation (~11.7 GF/s vs
   44–101 GF/s for the prepacked GEBP path); a register-blocked rewrite is the
   larger attention win if attend ever matters again at scale.

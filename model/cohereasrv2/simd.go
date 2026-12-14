@@ -65,6 +65,9 @@ func siluInPlace(x []float32) {
 		xb := x[off:end]
 		sc := scratch[:len(xb)]
 		if simd.VecScaleTo(sc, xb, -1) && simd.ExpF32To(sc, sc) {
+			if simd.SiLUFinishTo(xb, sc) {
+				continue
+			}
 			for i, v := range xb {
 				xb[i] = v / (1 + sc[i])
 			}

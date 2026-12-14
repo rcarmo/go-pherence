@@ -554,24 +554,43 @@ func gluInto(dst, u, bias, scratch []float32, rows, width int) {
 // the SiLU stage routes exp through the bounded SIMD kernel when scratch is
 // available, falling back to siluF32 otherwise.
 func depthwiseSilu(dst, src, kern, bias, scratch []float32, t, width int) {
-	for r := 0; r < t; r++ {
+	n := t * width
+	// The SIMD kernel wants the [width][9] checkpoint kernel transposed to
+	// tap-major [9][width]. The scratch buffer is idle during the conv stage
+	// (the SiLU stage reuses it afterwards), so the transpose lands there.
+	convDone := false
+	if t >= 9 && len(scratch) >= 9*width {
+		kernT := scratch[:9*width]
 		for c := 0; c < width; c++ {
-			var s float32
+			kb := kern[c*9:]
 			for j := 0; j < 9; j++ {
-				tt := r + j - 4
-				if tt < 0 || tt >= t {
-					continue
-				}
-				s += src[tt*width+c] * kern[c*9+j]
+				kernT[j*width+c] = kb[j]
 			}
-			dst[r*width+c] = s + bias[c]
+		}
+		convDone = simd.ConvDW9To(dst[:n], src[:n], kernT, bias, t, width)
+	}
+	if !convDone {
+		for r := 0; r < t; r++ {
+			for c := 0; c < width; c++ {
+				var s float32
+				for j := 0; j < 9; j++ {
+					tt := r + j - 4
+					if tt < 0 || tt >= t {
+						continue
+					}
+					s += src[tt*width+c] * kern[c*9+j]
+				}
+				dst[r*width+c] = s + bias[c]
+			}
 		}
 	}
-	n := t * width
 	if n > 0 && len(scratch) >= n {
 		sr := scratch[:n]
 		d := dst[:n]
 		if simd.VecScaleTo(sr, d, -1) && simd.ExpF32To(sr, sr) {
+			if simd.SiLUFinishTo(d, sr) {
+				return
+			}
 			for i := range d {
 				d[i] = d[i] / (1 + sr[i])
 			}
