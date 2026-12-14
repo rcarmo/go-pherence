@@ -386,13 +386,31 @@ func rmsNormRows(dst, x, w []float32, rows, width int, eps float64) {
 	}
 }
 
+// rmsNormInto normalizes one row into dst. The runtime kernel is in-place
+// and accumulates the sum of squares in float32 — the same accumulation
+// class as the C reference's CPU NORM (float s; s += z*z; 1/sqrtf) — and
+// applies (x*invRMS)*w, the same op order. When dst is a different buffer
+// we stage through it first; the scalar float64 loop below remains the
+// fallback for rejected shapes.
 func rmsNormInto(dst, x, w []float32, eps float64) {
+	n := len(x)
+	if n == 0 {
+		return
+	}
+	src := x
+	if len(dst) != n || &dst[0] != &x[0] {
+		copy(dst, x)
+		src = dst
+	}
+	if simd.RMSNormTo(src, w, float32(eps)) {
+		return
+	}
 	var sum float64
-	for _, v := range x {
+	for _, v := range src {
 		sum += float64(v) * float64(v)
 	}
-	scale := float32(1 / math.Sqrt(sum/float64(len(x))+eps))
-	for i, v := range x {
+	scale := float32(1 / math.Sqrt(sum/float64(n)+eps))
+	for i, v := range src {
 		dst[i] = v * scale * w[i]
 	}
 }
