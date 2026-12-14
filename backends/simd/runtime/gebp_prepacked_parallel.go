@@ -23,6 +23,13 @@ func SgemmNTPrepackedParallelTo(c, a, weights, packed []float32, m, n, k int, al
 		return false
 	}
 	workers := min(runtime.GOMAXPROCS(0), panels)
+	// Cap at 8 workers: an idle-machine GOMAXPROCS sweep on the en_us fixture
+	// shows encoder GEMMs scaling 4->8 workers (5.2s -> 3.7s encode) but
+	// collapsing at 9+ (8.1s at 9, 12.6s at 12). Each call ends in a
+	// wg.Wait barrier, so with more workers than the box can quietly hold,
+	// one preempted worker becomes tail latency for every call. Eight is the
+	// empirical optimum; the work throttle below still trims smaller jobs.
+	workers = min(workers, 8)
 	// Column partitioning is bit-exact at any worker count (each output panel
 	// accumulates over k in the same order in exactly one worker), so the only
 	// cost of more workers is goroutine spawn/join. Require ~8M MACs of GEMM
