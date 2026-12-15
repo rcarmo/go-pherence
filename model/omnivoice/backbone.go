@@ -3,7 +3,6 @@ package omnivoice
 import (
 	"context"
 	"fmt"
-	"runtime"
 
 	simd "github.com/rcarmo/go-pherence/backends/simd/runtime"
 	loader "github.com/rcarmo/go-pherence/loader/omnivoice"
@@ -304,13 +303,10 @@ func (b *Backbone) audioHeadProjectStart(targetFrames int) int {
 }
 
 func audioHeadProjectionRowGroup() int {
-	switch runtime.GOARCH {
-	case "amd64":
-		return 6
-	default:
-		// ARM64, RISC-V and portable gebp implementations all use four rows.
-		return 4
-	}
+	// Mirror the simd/runtime microkernel row-group size through the
+	// exported SgemmNTRowBlock constant; a per-GOARCH switch here would
+	// silently drift when a kernel's tile changes.
+	return simd.SgemmNTRowBlock
 }
 
 // embedRangeInto performs only token lookup and codebook addition, never attention.

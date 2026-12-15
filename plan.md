@@ -359,8 +359,10 @@ C oracle. So "byte-exact" below means **vs the C reference**.
   latency repeated across all ~144 GEMM calls per encode; the under-load
   "12 wins" A/B that justified `fb3f727e` was confounded. **Cap 8** (the
   observed optimum, safely below the cliff): en_us encode at GP=12
-  12.4→4.1–4.2 s; atp-35s idle A/B above. Note the cliff was measured at
-  t=250 — whether it moves with t or with background load is untested.
+  12.4→4.1–4.2 s; atp-35s idle A/B above. A cap-12 probe on a near-idle box
+  (load <1) still ran en_us in 8.5 s vs cap-8's 3.8 s — the cliff is intrinsic
+  to >8 workers (barrier × oversubscription), not load-dependent; cap-8 is
+  confirmed. Whether it moves with t is untested.
   Decode-side worker cap still open (last check confounded by a llama wake).
 - Decode is **DRAM-bandwidth-bound**: ~600 MB of decoder weights stream
   per token (~100 GB per 169-token pass); the re-profile's `dotRowsx4Asm`
@@ -385,12 +387,22 @@ C oracle. So "byte-exact" below means **vs the C reference**.
   by `LD1R { Vd.4S }, [Rn], #4` (load-and-replicate + post-index; raw WORD via
   llvm-mc ground truth — plan9 asm has no LD1R). Bit-identical by construction;
   en_us encode −9–11% (5/5 alternating rounds, under llama noise) ≈ 12%
-  kernel-level. The gain fell short of the ~1.7× issue-density theory, so the
-  kernel is likely partially L2-B-panel-streaming bound (80 KB panel > 64 KB
-  L1). Remaining candidates, all needing quiet-window validation: MR=6 tile
-  (24 acc + 4 B + 2 A temps fits in 32 regs; more FMAs per B load), and
-  software-pipelined A broadcasts (prefetch next iteration's LD1Rs into the 4
-  spare registers to hide load latency).
+  kernel-level. The gain fell short of the ~1.7× issue-density theory; the
+  MR=6 experiment below (33% less B traffic per FMA) bought almost nothing,
+  which points at FMA-issue / LD1R-latency binding rather than B-panel
+  streaming.
+  **MR=6 tile: implemented, bit-exact, tested — rejected.** 24 acc + 4 B + 3
+  A temps + alpha = exactly 32 vector registers, each row's LD1R interleaved
+  before its four VFMLAs (program-order correctness with cycled temps); the
+  omnivoice row-group mirror was switched from a per-GOARCH switch to the
+  exported `SgemmNTRowBlock` to prevent drift (kept). Measurement: en_us
+  min-of-8 −2.0% but **median +5.8% under load** (12-run distribution
+  3260–4689 ms vs MR4's tight 3328–3647 ms); atp-35s min-of-4 −1.2%. The
+  fast mode appeared in only two zero-contention moments; the 1.5× longer
+  per-call critical section makes the `wg.Wait` barrier tail more sensitive
+  to any preemption. Reverted to MR4+LD1R. Software-pipelined A broadcasts
+  remain untested but the kernel now looks near FMA-issue saturation, so the
+  expected value is low.
 - ~~`conv2d`/`depthwiseSilu` scalar conv stages (~1.9 s)~~ — `depthwiseSilu`
   done (item 16, 14×); the scalar stride-2 3×3 `conv2d` stages (0.82 s flat,
   subsample; <1% of the current profile) are the remaining NEON candidate.
