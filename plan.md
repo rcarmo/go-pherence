@@ -108,6 +108,89 @@ Progress checklist:
         keep watching — if it returns a 3rd time, build a stress harness and
         catch it under delve with the exact buffer addresses. Not a blocker.
 
+## Phi-4-mini-instruct support + arm64 runtime fixes (2026-12-15)
+
+**Phi-4-mini (microsoft/Phi-4-mini-instruct, `Phi3ForCausalLM`, 3.8B bf16) now
+runs end-to-end on CPU** via the existing `LoadLlama` + Llama graph + `llmgen`:
+`llmgen -model /home/me/scratch/phi-4-mini-instruct -prompt "The capital of
+France is" -tokens 32` emits coherent text ("… Paris. The Eiffel Tower is
+located in Paris. …"). Load 23.3 s (7.6 GB safetensors → f32, 18.5 GB RSS);
+~1.0 tok/s (~965–1020 ms/token) under external llama-server contention — this
+is the **optimization baseline**, not a finished number. Model lives at
+`/home/me/scratch/phi-4-mini-instruct` (never in the repo).
+
+What it took (all reuse of existing machinery; no new kernels):
+
+- **Fused-tensor split** (`model/llama.go`): the checkpoint ships
+  `self_attn.qkv_proj` ([q|k|v] rows, 5120×3072) and `mlp.gate_up_proj`
+  ([gate;up], 16384×3072) — no separate q/k/v or gate/up tensors exist.
+  Probed once at layer 0 (`hasMergedQKV`/`hasMergedGateUp` via `tryLoad`),
+  split row-wise per layer via `loadRaw`+`splitT`; the parts replace the fused
+  buffer so **memory is unchanged**. Order matches HF modeling_phi3.py:180
+  (q = rows [0,3072), k = [3072,4096), v = [4096,5120)) and :67
+  (`chunk(2, dim=-1)` → gate first half, up second half). `large =
+  HiddenSize ≥ 3000` → 3072 → NT path, no transpose (same as other large
+  models → the prepacked GEBP kernels apply directly).
+- **LongRoPE + partial rotary** (`model/rope.go`, `model/common/config.go`):
+  new config fields `partial_rotary_factor`, `original_max_position_embeddings`,
+  nested `rope_scaling`. `ropeGeom()` derives halfDim = rotDim/2 = 48
+  (0.75×128; 32 dims pass through). `buildRoPETable` routes through
+  `simd.BuildRoPEFreqsWithFactors(maxSeq, 48, 96, θ, long_factor)` — the
+  factors builder's `pos·θ^(−2i/nDims)/factor[i]` is algebraically identical
+  to HF's `pos·inv_freq[i]` (rope_utils.py). Attention scale
+  `sqrt(1+ln(131072/4096)/ln(4096)) ≈ 1.19024` multiplies every cos/sin entry
+  (HF scales cos/sin inside the rope embedding, modeling_phi3.py:378-379).
+  Derived once in LoadLlama into `m.ropeFactors`/`m.ropeAttnScale`; long vs
+  short factor chosen by HF rule (expanded > original → long).
+- **RoPE call-site coalescing**: the four generic rope sites (forward_layer,
+  cpu_prefill, batch_prefill CPU fallback, runLegacyCPUToken) now call one
+  `m.applyRoPEQK` helper that branches partial vs full internally; Gemma4's
+  dual-table path untouched.
+- **GPT-4o tokenizer mode** (`loader/tokenizer/tokenizer.go`): phi4's
+  tokenizer.json is a bare BPE (200019 vocab + 12 added) with a GPT-4o Split
+  pretokenizer. The repo's byte table (`getByteEncoder`: Latin-1 literal +
+  chr(256+n) complements, SHY excluded) **already matches GPT-4o exactly** —
+  only the split regex was missing. Added `gpt4oSplitSource/Regex` (RE2-safe:
+  the `\s+(?!\S)` alternative is dropped; `splitWhitespaceRuns` emulates it,
+  as for GPT-2) + `byteLevelGPT4o` detection. **Verified against the o200k_base
+  oracle (gpt-tokenizer via bun): 6/6 test strings tokenize to identical IDs**
+  (contractions one piece, `\p{N}{1,3}` digit grouping, case-class splits,
+  non-ASCII). Special tokens: `<|endoftext|>`=199999, `<|assistant|>`=200019.
+- Tied embeddings (`lm_head.weight` absent from the checkpoint) already handled
+  (`m.LMHead = m.EmbedTokens`); multi-shard safetensors already handled by
+  `weights.OpenSafetensors`.
+
+**Pre-existing bugs found & fixed along the way** (both reproducible on clean
+HEAD `1cc155d5`, unrelated to phi4):
+
+1. **arm64 `RMSNormBF16` SIGSEGV** — `rmsNormBF16Asm` called
+   `BL ·rmsNormAsm`/`BL ·toBF16Asm` relying on frame-pointer aliasing between
+   identical arg frames; the arm64 BL pass-through faulted (wild `w` pointer).
+   Deterministic: any run reaching `RMSNormBF16` on arm64 crashed (gemma3 BF16
+   norm, gemma4 PLI). **Fix: compose at Go level** (`rmsNormAsm` +
+   `toBF16Asm`); removed both arch `rmsNormBF16Asm` TEXTs (amd64's was a
+   correct self-contained duplicate — coalesced away). Verified: standalone
+   16-elem test passes; `TestCPUPrefillMatchesSequential` (crashed 3/3 before)
+   now ok; arm64/amd64/riscv64 all build. The only asm→asm `BL` pass-throughs
+   in the runtime were these two — no other instances of the pattern.
+2. **amd64/riscv64 build break** — `div_one_plus_other.go` (`!arm64`) defined
+   `HasDivOnePlusAsm = false` but no `divOnePlusAsm`, which shared
+   `div_one_plus.go` references → `undefined: divOnePlusAsm` on every non-arm64
+   build (broken since the Cohere SiLU stack; the repo only ever built
+   aarch64). Fix: scalar stub in `div_one_plus_other.go` (never called; the
+   `HasDivOnePlusAsm` guard comes first).
+
+**New known pre-existing failure — do not chase (out of phi4 scope):**
+`TestDecodeLoopGolden/gemma4_pli` expects `[1 5 9 2 7 3 6 9 12 7 6 9]`, gets
+`[… 0 0 0 0 0 0]`. Bisect: the test+golden were created in `1677417a` **in a
+crashing state** (SIGSEGV — the same rmsNormBF16Asm pass-through), so the
+golden was never validated on arm64; at `37480122^` (ad7f4b14) it runs and
+emits zeros cleanly; at HEAD it crashed (pass-through) until fix #1 above
+restored the pre-crash behavior (zeros). The zeros are a **gemma4-PLI decode
+bug older than 37480122**, masked by the crash. Do not re-record the golden
+(zeros are degenerate output); investigate the gemma4 PLI path separately. The
+other three subtests (llama_plain, qwen3_qknorm, gemma3_preffn) pass.
+
 ## Status: parity complete + ~3× CPU optimization (NEON/ASIMD, arm64)
 
 The port matches the C reference (antirez/cohere-asr.c @ 41d2e04) **exactly** on
