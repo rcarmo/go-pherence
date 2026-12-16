@@ -191,6 +191,35 @@ bug older than 37480122**, masked by the crash. Do not re-record the golden
 (zeros are degenerate output); investigate the gemma4 PLI path separately. The
 other three subtests (llama_plain, qwen3_qknorm, gemma3_preffn) pass.
 
+**Worker-cap coalescing experiment — tried, measured, reverted.** The uncapped
+`GOMAXPROCS` worker pattern (barrier-style parallel-for) existed in six more
+places beyond `SgemmNTPrepackedParallelTo` (GemvRowsParallel,
+gemmRowsParallelDots, GemmRowsBF16Parallel, SgemmNNParallelTo,
+GemmRowsParallel, GQA attention_parallel). Coalesced them behind a
+`parallelWorkers()` helper capped at 8 (the 0f66bac8 policy) — bit-exact
+(parity 8/8, TestDecoderSequences, TestCPUPrefillMatchesSequential all pass) —
+then A/B'd cap-8 vs cap-12 on the two real consumers:
+
+- **phi4 decode** (GemvRowsParallel, DRAM-bound, 128 GEMV/token): 10
+  alternating runs, both orderings — cap-12 median 1033 ms/tok vs cap-8 1121
+  (uncapped −7.8%; 8 of 10 cap-12 runs landed below cap-8's 10-run minimum of
+  1064). Per-round wins were mixed in the reversed run, but the median held in
+  both orderings.
+- **cohere en_us** (5 alternating rounds, load ~10): encode median 12.8 s
+  (uncapped) vs 15.1 s (capped) — 4/5 rounds uncapped; decode median 2.68 vs
+  2.60 s — contradictory (uncapped won 4/5 rounds, capped won the median) =
+  noise.
+
+**Decision: reverted** (tree back to `8c939dc0` for those files). The proven
+cliff (0f66bac8) is specific to the *compute-bound* GEBP tile kernel — its
+barrier × oversubscription tail dominates there. The GEMV/GEMM-rows/attention
+paths are DRAM-bound: workers stall on memory, so extra goroutines add
+memory-level parallelism (more outstanding read streams) rather than FMA-issue
+pressure — the cap buys nothing while costing stream count. **Do not re-attempt
+extending the GEBP cap-8 policy to the memory-bound paths without new
+idle-machine evidence.** (All measurements here were under external
+llama-server contention, load ~8–10 — medians only, per house methodology.)
+
 ## Status: parity complete + ~3× CPU optimization (NEON/ASIMD, arm64)
 
 The port matches the C reference (antirez/cohere-asr.c @ 41d2e04) **exactly** on
