@@ -38,6 +38,9 @@ func gemmRowsParallelDots(out, x, w []float32, batch, rows, cols int) bool {
 	if nWorkers > rows/64 {
 		nWorkers = rows / 64
 	}
+	if nWorkers > maxParallelWorkers() {
+		nWorkers = maxParallelWorkers()
+	}
 	if nWorkers < 1 {
 		nWorkers = 1
 	}
@@ -98,6 +101,9 @@ func GemmRowsBF16Parallel(out, x []float32, w []uint16, batch, rows, cols int) b
 	if nWorkers > rows/64 {
 		nWorkers = rows / 64
 	}
+	if nWorkers > maxParallelWorkers() {
+		nWorkers = maxParallelWorkers()
+	}
 	if nWorkers < 1 {
 		nWorkers = 1
 	}
@@ -157,6 +163,9 @@ func sgemmNTBlockedParallelTo(c, a, b []float32, m, n, k, nWorkers int) bool {
 	if nWorkers > tiles {
 		nWorkers = tiles
 	}
+	if nWorkers > maxParallelWorkers() {
+		nWorkers = maxParallelWorkers()
+	}
 	if nWorkers <= 1 {
 		SgemmNTBlockedFMA(m, n, k, 1, unsafe.Pointer(&a[0]), unsafe.Pointer(&b[0]), unsafe.Pointer(&c[0]), k, k, n)
 		return true
@@ -196,6 +205,9 @@ func SgemmNNParallelTo(c, a, b []float32, m, n, k int, alpha float32, lda, ldb, 
 	}
 	if nWorkers > n/64 {
 		nWorkers = n / 64
+	}
+	if nWorkers > maxParallelWorkers() {
+		nWorkers = maxParallelWorkers()
 	}
 	if nWorkers < 1 {
 		nWorkers = 1

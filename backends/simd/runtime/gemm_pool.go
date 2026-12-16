@@ -324,6 +324,7 @@ func (p *GEMMPool) runColumnsChecked(ctx context.Context, c, a, w, packed []floa
 }
 
 func (p *GEMMPool) worker(i int) {
+	pinWorker(i)
 	defer p.wg.Done()
 	w := &p.states[i]
 	for job := range w.jobCh {

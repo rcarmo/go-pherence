@@ -35,6 +35,9 @@ func GQAAttentionHeadsParallelTo(out, scores, q, kCache, vCache []float32, seqLe
 	if nWorkers > numHeads {
 		nWorkers = numHeads
 	}
+	if nWorkers > maxParallelWorkers() {
+		nWorkers = maxParallelWorkers()
+	}
 
 	out = out[:h]
 	clear(out)

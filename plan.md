@@ -388,6 +388,119 @@ not "fix" the kernels.
   this box shares RAM with a 52 GB-capped inference server and will
   intermittently swap.
 
+## C-vs-Go baseline: the first direct comparison — C is 1.9–2.7× faster (2026-12-16)
+
+Goal restated by the user: **make the Go/asm code as fast as or faster than C**.
+This is the first time the C reference was actually timed (all prior benchmarking
+was Go-vs-Go). Reference: `/home/me/scratch/cohere-asr.c/cohere_asr` (antirez's C,
+-O3 -march=native, **linked against OpenBLAS + OpenMP** — its GEMM/GEMV/attention
+all go through `cblas_sgemm`/`cblas_sgemv`; OpenBLAS forced to 1 thread per
+OpenMP parallel region, **8 OpenMP threads default** = the 8×A720 big cores).
+
+### Idle A/B (alternating rounds, load 0.5–5, medians)
+
+| fixture | C | Go | C advantage |
+|---|---|---|---|
+| en_us 10.02 s | **4.46–4.61 s** (5 rounds, tight) | 8.33–9.41 s | **~2.0×** |
+| atp-35s 35.0 s | **12.32–13.19 s** | 34.24–35.72 s | **~2.7×** |
+
+Under heavy contention (load 8–10, llama-server active) the gap shrinks to ~1.1–1.2×
+because C's OpenMP barriers degrade 3.6× (4.6→16.4 s) vs Go's 2.1× (9.4→19.8 s).
+The fair (idle) comparison is the one above.
+
+### Phase breakdown (en_us, from each binary's own JSON stats)
+
+| phase | C | Go | gap |
+|---|---|---|---|
+| load+startup | ~1.44 s | ~2.87 s | 2.0× |
+| encoder | 2470 ms | 3805 ms | **1.54×** |
+| decoder | 550 ms (15.7 ms/tok) | 1656 ms (47.3 ms/tok) | **3.01×** |
+| inference total | 3021 ms | 5461 ms | 1.81× |
+
+C's decoder runs at **~38.7 GB/s** (roofline); Go's decoder GEMV path delivers
+only **~25 GB/s** attributable to the kernel, ~13 GB/s end-to-end.
+
+### pprof findings (TestProfileEncode / TestProfileDecode, en_us)
+
+- **Encode: `gebpMicroKernel` = 76% flat** — the encoder gap is purely the GEMM
+  microkernel vs OpenBLAS SGEMM. (`packBNTAsm` 6.5% + `bf16WidenToF32Asm` 5.5%
+  are load-time costs inside the profile window.)
+- **Decode: `dotRowsx4Asm` = 52% flat**, `sgemmNTTileFMA` 15% + `sdotAsm` 12%
+  (attention), futex/stealWork ~7% (goroutine sync). Note the F32 8-row GEMV
+  path is `dotRowsx8_other` = 2× `dotRowsx4` — **there is no dedicated arm64
+  8-row F32 GEMV kernel** (only the BF16 one from 55849889).
+
+### Key facts uncovered
+
+- **The Cohere checkpoint is BF16 on disk** (1779 BF16 tensors, ~2.1 B params).
+  Both C and Go widen BF16→F32 at load (C must — OpenBLAS is F32-only); Go
+  materializes 4.3 GB of F32 copies. The chip has BF16 hardware (BFDOT/BFMMLA)
+  that neither path uses.
+- Accumulation-order changes are **empirically parity-safe**: C (OpenBLAS) and
+  Go (gebp/dotRows) already use different kernels/orders yet match C's
+  transcripts byte-exactly on all 8 parity checks — greedy argmax absorbs
+  last-ulp differences on these fixtures. (Still: every op-form change must
+  pass the 8-check suite.)
+
+### Strategy to close the gap
+
+- **A. F32 kernel parity (gets ≈C)**: reblock gebp toward OpenBLAS-level ILP;
+  dedicated 8-row arm64 F32 GEMV kernel targeting 39 GB/s; cut per-call
+  sync/attention overhead (persistent pool / fused decode step); speed up or
+  defer load-time widen+prepack (2.55 s of the 2.87 s load).
+- **B. BF16 hardware (the "faster than C" lever)**: keep weights BF16 (half the
+  load, half the GEMV bandwidth) + BFDOT/BFMMLA kernels (2× MACs/instruction,
+  no inline-widening instruction tax that killed 55849889's approach). C cannot
+  follow here (OpenBLAS is F32-only). Parity risk is higher (activation BF16
+  rounding) — must pass the 8-check suite; do after A.
+- **C. cgo+OpenBLAS** — rejected: the goal is the Go/asm code being fast, not
+  delegating to a C library.
+
+Attack order: decode GEMV kernel → encode gebp → load → attention/sync → BF16.
+
+### Core pinning: the big.LITTLE fix (2026-12-16, same session)
+
+The gp=12 decode collapse (1594 ms vs 652 ms at gp=8) is a big.LITTLE
+pathology: this SoC has 8×A720 (cap 866-1024) + 4×A520 (cap 279, ~27%), and
+barrier-synchronized workers that land on little cores set the tail latency.
+GEMV bench with rotating DRAM-resident buffers (decode shapes):
+
+| GOMAXPROCS | 1024×1024 | 512×1024 | 3072×1024 | 1024×3072 | 16384×1024 |
+|---|---|---|---|---|---|
+| 12 (old default) | 6.18 | 6.60 | 14.76 | 16.71 | 22.21 |
+| 8 | 11.76 | 8.99 | 14.48 | 21.08 | 23.09 |
+| 4 | 29.08 | 23.58 | 26.11 | 28.85 | 39.30 |
+| 1 | 18.86 | 29.63 | 16.31 | 17.22 | 15.38 |
+
+End-to-end (en_us): dec 1594 (gp12) / 652 (gp8) / 630 (gp4) / 629 (gp6);
+enc 3391 (gp12) / 3162 (gp8) / 4406 (gp4) — decode flat 4-8, encode wants 8.
+
+**What was tried (all measured):**
+- **Per-call `LockOSThread`+`sched_setaffinity` pinning: NEGATIVE.** Short-lived
+  worker goroutines force M create/destroy per call (~100-150µs/worker): the
+  1024×1024 GEMV went 144→652µs/call (4.5× SLOWER) at 4 workers. pid=0
+  semantics verified per-thread (not process-wide) — the churn is the killer.
+  Documented in `pin_linux_arm64.go`; do not retry without a persistent pool.
+- **Worker caps alone (`maxParallelWorkers`=8): INSUFFICIENT.** Caps cut
+  workers to 8 but the energy-aware scheduler still spreads them (plus GC/main
+  threads) across all 12 CPUs — dec stayed 1539-1634 at gp=12.
+- **Process-level pinning: THE FIX.** `simd.PinToPerformanceCores()` at CLI
+  startup: `sched_setaffinity(main, big-core mask)` + `GOMAXPROCS=len(big)` —
+  every runtime thread inherits the mask; no churn; deterministic placement.
+  Topology from `/sys/cpu/cpuN/cpu_capacity` (≥75% of max = big); no-op on
+  uniform machines / missing sysfs / non-linux-arm64.
+
+Result (en_us, pinned): **enc 3081 ms, dec 712 ms** → inference 3.79 s vs C
+3.02 s (**1.25×, down from 1.81×**); wall ~6.9 s vs C 4.46 s. Parity 8/8 +
+TestDecoderSequences bit-exact (per-row accumulation order is worker-count
+invariant). GEMMPool workers (long-lived) keep per-thread pinning — pinned
+once at pool start, no churn.
+
+Remaining gaps vs C: load 3.1 s vs 1.4 s (bf16 widen + prepack ≈2.5 s);
+decode 712 vs 550 (dotRowsx4Asm ~25 GB/s vs OpenBLAS ~39); encode 3081 vs
+2470 (gebp vs OpenBLAS SGEMM). Persistent pinned worker pool would remove
+per-call spawn overhead on top (backlog).
+
 ## Status: parity complete + ~3× CPU optimization (NEON/ASIMD, arm64)
 
 The port matches the C reference (antirez/cohere-asr.c @ 41d2e04) **exactly** on

@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	simd "github.com/rcarmo/go-pherence/backends/simd/runtime"
+
 	"github.com/rcarmo/go-pherence/loader/audio"
 	"github.com/rcarmo/go-pherence/loader/audio/media"
 	"github.com/rcarmo/go-pherence/model/cohereasrv2"
@@ -36,6 +38,9 @@ type options struct {
 }
 
 func main() {
+	if n, ok := simd.PinToPerformanceCores(); ok {
+		fmt.Fprintf(os.Stderr, "diarize-transcribe: pinned to %d performance cores\n", n)
+	}
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "diarize-transcribe:", err)
 		os.Exit(1)

@@ -7,6 +7,8 @@ import (
 	"os"
 	"time"
 
+	simd "github.com/rcarmo/go-pherence/backends/simd/runtime"
+
 	"github.com/rcarmo/go-pherence/internal/checked"
 	"github.com/rcarmo/go-pherence/loader/tokenizer"
 
@@ -14,6 +16,9 @@ import (
 )
 
 func main() {
+	if n, ok := simd.PinToPerformanceCores(); ok {
+		fmt.Fprintf(os.Stderr, "llmgen: pinned to %d performance cores\n", n)
+	}
 	dir := flag.String("model", "", "model directory")
 	prompt := flag.String("prompt", "The meaning of life is", "input prompt")
 	tokens := flag.Int("tokens", 50, "tokens to generate")

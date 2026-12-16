@@ -176,6 +176,9 @@ func GemvRowsParallel(out, x, w []float32, rows, cols int) bool {
 	if nWorkers > rows/64 {
 		nWorkers = rows / 64
 	}
+	if nWorkers > maxParallelWorkers() {
+		nWorkers = maxParallelWorkers()
+	}
 	if nWorkers < 1 {
 		nWorkers = 1
 	}
@@ -268,6 +271,9 @@ func GemvRowsBF16Parallel(out []float32, x []float32, w []uint16, rows, cols int
 	}
 	if nWorkers > rows/64 {
 		nWorkers = rows / 64
+	}
+	if nWorkers > maxParallelWorkers() {
+		nWorkers = maxParallelWorkers()
 	}
 	if nWorkers < 1 {
 		nWorkers = 1

@@ -40,6 +40,9 @@ func (s *stringSlice) String() string     { return strings.Join(*s, ",") }
 func (s *stringSlice) Set(v string) error { *s = append(*s, v); return nil }
 
 func main() {
+	if n, ok := simd.PinToPerformanceCores(); ok {
+		fmt.Fprintf(os.Stderr, "cohere-transcribe: pinned to %d performance cores\n", n)
+	}
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "cohere-transcribe:", err)
 		os.Exit(1)
