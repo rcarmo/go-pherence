@@ -301,29 +301,38 @@ func (m *Model) subsample(mel []float32, frames int, sc *encoderScratch) int {
 func conv2d(dst, src []float32, tIn, freqIn, r int, kern, bias []float32) {
 	freqOut := freqIn / 2
 	tOut := (tIn + 1) / 2
-	for i := 0; i < tOut*freqOut*256; i++ {
-		ch := i % 256
-		f := i / 256 % freqOut
-		t := i / 256 / freqOut
-		s := bias[ch]
-		for u := 0; u < 3; u++ {
-			h := t*2 + u - 1
-			if h < 0 || h >= tIn {
-				continue
-			}
-			for v := 0; v < 3; v++ {
-				w := f*2 + v - 1
-				if w < 0 || w >= freqIn {
-					continue
+	// Nested t/f/ch loops with incremental indexing: the flat-i form needed
+	// two variable-divisor div/mods per output element (~16M elements per
+	// 10 s audio); the loop-carried base removes them. Per-element arithmetic
+	// and accumulation order are unchanged, so results are bit-identical.
+	for t := 0; t < tOut; t++ {
+		t2 := t * 2
+		for f := 0; f < freqOut; f++ {
+			base := (t*freqOut + f) * 256
+			f2 := f * 2
+			for ch := 0; ch < 256; ch++ {
+				s := bias[ch]
+				for u := 0; u < 3; u++ {
+					h := t2 + u - 1
+					if h < 0 || h >= tIn {
+						continue
+					}
+					rowBase := h * freqIn
+					for v := 0; v < 3; v++ {
+						w := f2 + v - 1
+						if w < 0 || w >= freqIn {
+							continue
+						}
+						sc := 0
+						if r != 1 {
+							sc = ch
+						}
+						s += src[(rowBase+w)*r+sc] * kern[ch*9+u*3+v]
+					}
 				}
-				sc := 0
-				if r != 1 {
-					sc = ch
-				}
-				s += src[(h*freqIn+w)*r+sc] * kern[ch*9+u*3+v]
+				dst[base+ch] = s
 			}
 		}
-		dst[i] = s
 	}
 	if r == 1 {
 		// conv0 SiLU epilogue: was a per-element scalar f64 exp inside the

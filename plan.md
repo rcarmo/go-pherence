@@ -537,6 +537,32 @@ package (fft/conv1d asm). Coverage is broad; the audit found these gaps:
 5. **Mel dither/pre-emphasis stay scalar** — reference bit-exactness
    (Box-Muller with math.Log/Sqrt/Cos/Sin f64) and small cost (~16 ms/10 s).
 
+### Load-time parallelization (2026-12-16, after the audit)
+
+The encode profile showed load = 3.1 s vs C's 1.4 s, dominated by two
+**single-threaded** passes: `bf16WidenToF32Asm` 1.19 s (every BF16 tensor is
+widened at safetensors read) and `packBNTAsm` 1.15 s (serial panel loop in
+`packSgemmNTWeightsIntoChecked`). Both are element-/panel-wise independent:
+
+- `BF16WidenToF32`: chunked across `maxParallelWorkers()` workers for buffers
+  ≥64K elements (bit-identical; small buffers stay serial).
+- Prepack panel loop: chunked the same way.
+
+**Load: 3.1 s → 1.64–1.70 s** (C parity ≈1.4 s). Parity 8/8 +
+TestDecoderSequences bit-exact.
+
+Also restructured `conv2d` (SUBSAMPLE) from flat-i with two variable-divisor
+div/mods per element to nested t/f/ch loops with incremental indexing —
+bit-identical (parity 8/8), perf-neutral (the tap loop, not div/mod, is the
+cost; 0.25→0.23 s CPU). NEON interior-rectangle kernel remains a future
+lever (~5% of encode).
+
+Current state (en_us / atp-35s, pinned, post-load-fix):
+- en_us: enc 2990 ms, dec 678 ms → inference 3.67 s vs C 3.02 s (**1.21×**)
+- atp-35s: enc 11081 ms (2× the pre-pinning 22.5 s), dec 5450 ms (1.5× the
+  8.2 s) — wall ≈18 s vs C 12.3–13.2 s. Remaining gaps: decode GEMV kernel
+  (dotRowsx4Asm ~25 GB/s vs OpenBLAS ~39) and gebp vs OpenBLAS SGEMM.
+
 ## Status: parity complete + ~3× CPU optimization (NEON/ASIMD, arm64)
 
 The port matches the C reference (antirez/cohere-asr.c @ 41d2e04) **exactly** on

@@ -2,6 +2,7 @@ package simd
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/rcarmo/go-pherence/internal/checked"
 	"unsafe"
@@ -103,6 +104,36 @@ func packSgemmNTWeightsIntoChecked(weights []float32, k, ldb int, dst []float32,
 		return nil, fmt.Errorf("simd: packed NT weights buffer must not overlap source weights")
 	}
 	panelStride := k * gebpNR
+	// Panels are independent, deterministic writes; spreading them across
+	// workers is bit-identical and turns load-time prepacking (≈1.2 s serial
+	// for the Cohere checkpoint) into a bandwidth-bound parallel pass.
+	w := maxParallelWorkers()
+	if w > fullPanels {
+		w = fullPanels
+	}
+	if w > 1 {
+		chunk := (fullPanels + w - 1) / w
+		var wg sync.WaitGroup
+		for wi := 0; wi < w; wi++ {
+			p0 := wi * chunk
+			p1 := p0 + chunk
+			if p1 > fullPanels {
+				p1 = fullPanels
+			}
+			if p0 >= p1 {
+				break
+			}
+			wg.Add(1)
+			go func(p0, p1 int) {
+				defer wg.Done()
+				for panel := p0; panel < p1; panel++ {
+					packBNT(weights, ldb, panel*gebpNR, gebpNR, k, out[panel*panelStride:(panel+1)*panelStride])
+				}
+			}(p0, p1)
+		}
+		wg.Wait()
+		return out, nil
+	}
 	for panel := 0; panel < fullPanels; panel++ {
 		packBNT(weights, ldb, panel*gebpNR, gebpNR, k, out[panel*panelStride:(panel+1)*panelStride])
 	}

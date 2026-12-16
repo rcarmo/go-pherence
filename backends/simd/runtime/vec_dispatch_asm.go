@@ -2,7 +2,11 @@
 
 package simd
 
-import "github.com/rcarmo/go-pherence/backends/simd/kernels"
+import (
+	"sync"
+
+	"github.com/rcarmo/go-pherence/backends/simd/kernels"
+)
 
 //go:noescape
 func snrm2Asm(x []float32) float32
@@ -177,12 +181,42 @@ func BF16VecAddAsm(dst, a, b []uint16) {
 }
 
 // BF16WidenToF32 converts []uint16 BF16 to []float32 using SIMD when available.
+// Large buffers are spread across worker goroutines (the conversion is
+// element-wise, so chunking is bit-identical); this is load-time critical —
+// the Cohere checkpoint ships BF16 and every tensor is widened here (~1.2 s
+// serial). Buffers under 64K elements stay serial to avoid spawn overhead.
 func BF16WidenToF32(dst []float32, src []uint16) {
-	if len(src) > 0 && len(dst) == len(src) && HasVecAsm {
-		bf16WidenToF32Asm(dst, src)
+	if len(src) == 0 || len(dst) != len(src) || !HasVecAsm {
+		bf16WidenToF32Go(dst, src)
 		return
 	}
-	bf16WidenToF32Go(dst, src)
+	n := len(src)
+	w := maxParallelWorkers()
+	if w > n>>16 {
+		w = n >> 16
+	}
+	if w > 1 {
+		chunk := (n + w - 1) / w
+		var wg sync.WaitGroup
+		for wi := 0; wi < w; wi++ {
+			lo := wi * chunk
+			hi := lo + chunk
+			if hi > n {
+				hi = n
+			}
+			if lo >= hi {
+				break
+			}
+			wg.Add(1)
+			go func(lo, hi int) {
+				defer wg.Done()
+				bf16WidenToF32Asm(dst[lo:hi], src[lo:hi])
+			}(lo, hi)
+		}
+		wg.Wait()
+		return
+	}
+	bf16WidenToF32Asm(dst, src)
 }
 
 // BF16NarrowFromF32 converts []float32 to []uint16 BF16 using SIMD when available.
