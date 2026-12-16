@@ -23,9 +23,6 @@ func vecScaleAsm(dst, a []float32, scale float32)
 func rmsNormAsm(x, w []float32, eps float32)
 
 //go:noescape
-func rmsNormBF16Asm(x, w []float32, eps float32)
-
-//go:noescape
 func toBF16Asm(x []float32)
 
 //go:noescape
@@ -123,9 +120,13 @@ func RMSNorm(x, w []float32, eps float32) {
 }
 
 // RMSNormBF16 is RMSNorm with each output rounded to BF16 precision.
+// Composed at Go level from the two standalone kernels: an asm-to-asm
+// BL pass-through would rely on frame-pointer aliasing between the two
+// argument frames, which faulted on arm64 (wild w pointer).
 func RMSNormBF16(x, w []float32, eps float32) {
 	if len(x) > 0 && len(x) == len(w) && HasVecAsm {
-		rmsNormBF16Asm(x, w, eps)
+		rmsNormAsm(x, w, eps)
+		toBF16Asm(x)
 		return
 	}
 	rmsNormBF16Go(x, w, eps)

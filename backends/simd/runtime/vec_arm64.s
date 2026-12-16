@@ -367,22 +367,6 @@ rn_apply_scalar_loop:
 rn_done:
     RET
 
-// func RMSNormBF16(x, w []float32, eps float32)
-// Same as RMSNorm + BF16 truncate on output
-TEXT ·rmsNormBF16Asm(SB), NOSPLIT, $0-52
-    // For ARM64, just call RMSNorm then ToBF16
-    // (ARM64 doesn't have a convenient BF16 AND mask like AVX2 VANDPS)
-    MOVD    x_base+0(FP), R0
-    MOVD    x_len+8(FP), R2
-
-    // Call RMSNorm first
-    BL      ·rmsNormAsm(SB)
-
-    // Then truncate to BF16
-    // Reuse the standalone ToBF16 entry instead of branching into another TEXT body.
-    BL      ·toBF16Asm(SB)
-    RET
-
 // func ToBF16(x []float32)
 TEXT ·toBF16Asm(SB), NOSPLIT, $0-24
     MOVD    x_base+0(FP), R0
