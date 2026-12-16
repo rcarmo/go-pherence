@@ -173,11 +173,7 @@ func (m *LlamaModel) ForwardLayer(hidden []float32, layerIdx, step, pos int, kvC
 			applyRoPEPartial(k, freqs, pos, numKVHeads, layerHeadDim, rotHalf)
 		}
 	} else {
-		freqs := m.ensureRoPE(pos)
-		applyRoPE(q, freqs, pos, numHeads, layerHeadDim)
-		if k != nil {
-			applyRoPE(k, freqs, pos, numKVHeads, layerHeadDim)
-		}
+		m.applyRoPEQK(q, k, pos, numHeads, numKVHeads, layerHeadDim)
 	}
 
 	// KV cache

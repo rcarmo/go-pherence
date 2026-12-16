@@ -226,6 +226,27 @@ func LoadLlama(dir string) (model *LlamaModel, err error) {
 		}
 		return load(name, shape).Transpose2D()
 	}
+	// loadRaw fetches a tensor's float32 data without wrapping it, for callers
+	// that split the buffer into several tensors (fused QKV / gate-up).
+	loadRaw := func(name string) []float32 {
+		data, _, err := f.GetFloat32(prefixedName(name))
+		if err != nil && prefix != "" {
+			data, _, err = f.GetFloat32(name)
+		}
+		if err != nil {
+			panic(fmt.Sprintf("load %s: %v", name, err))
+		}
+		return data
+	}
+	// splitT wraps row-major data as one projection weight, matching loadT's
+	// layout rule (transposed for the NN path unless large).
+	splitT := func(data []float32, rows, cols int) *tensor.Tensor {
+		t := tensor.FromFloat32(data, []int{rows, cols})
+		if large {
+			return t
+		}
+		return t.Transpose2D()
+	}
 
 	// loadQW loads raw GPTQ quantized weight without dequantization.
 	loadQW := func(name string, outDim, inDim int) *QuantWeight {
@@ -385,6 +406,11 @@ func LoadLlama(dir string) (model *LlamaModel, err error) {
 	}
 	_ = tryLoad
 
+	// Phi-4-mini ships fused QKV and gate/up projections; detect once so the
+	// layer loop can split them into the per-projection weights the graph uses.
+	hasMergedQKV := tryLoad("model.layers.0.self_attn.qkv_proj.weight")
+	hasMergedGateUp := tryLoad("model.layers.0.mlp.gate_up_proj.weight")
+
 	m.Layers = make([]LlamaLayer, cfg.NumLayers)
 	for l := 0; l < cfg.NumLayers; l++ {
 		p := fmt.Sprintf("model.layers.%d", l)
@@ -502,14 +528,29 @@ func LoadLlama(dir string) (model *LlamaModel, err error) {
 			layer = LlamaLayer{
 				InputNorm: load(p+".input_layernorm.weight", []int{h}),
 				PostNorm:  load(p+".post_attention_layernorm.weight", []int{h}),
-				QW:        loadT(p+".self_attn.q_proj.weight", []int{qDimL, h}),
-				KW:        loadT(p+".self_attn.k_proj.weight", []int{kvDimL, h}),
-				VW:        loadT(p+".self_attn.v_proj.weight", []int{kvDimL, h}),
 				OW:        loadT(p+".self_attn.o_proj.weight", []int{h, oDimIn}),
 			}
+			if hasMergedQKV {
+				// Fused [q|k|v] rows in one tensor; split row-wise. The parts
+				// replace the fused buffer, so memory use is unchanged.
+				data := loadRaw(p + ".self_attn.qkv_proj.weight")
+				layer.QW = splitT(data[:qDimL*h], qDimL, h)
+				layer.KW = splitT(data[qDimL*h:(qDimL+kvDimL)*h], kvDimL, h)
+				layer.VW = splitT(data[(qDimL+kvDimL)*h:], kvDimL, h)
+			} else {
+				layer.QW = loadT(p+".self_attn.q_proj.weight", []int{qDimL, h})
+				layer.KW = loadT(p+".self_attn.k_proj.weight", []int{kvDimL, h})
+				layer.VW = loadT(p+".self_attn.v_proj.weight", []int{kvDimL, h})
+			}
 			if !isMoELayer {
-				layer.GateW = loadT(p+".mlp.gate_proj.weight", []int{cfg.Intermediate, h})
-				layer.UpW = loadT(p+".mlp.up_proj.weight", []int{cfg.Intermediate, h})
+				if hasMergedGateUp {
+					data := loadRaw(p + ".mlp.gate_up_proj.weight")
+					layer.GateW = splitT(data[:cfg.Intermediate*h], cfg.Intermediate, h)
+					layer.UpW = splitT(data[cfg.Intermediate*h:], cfg.Intermediate, h)
+				} else {
+					layer.GateW = loadT(p+".mlp.gate_proj.weight", []int{cfg.Intermediate, h})
+					layer.UpW = loadT(p+".mlp.up_proj.weight", []int{cfg.Intermediate, h})
+				}
 				layer.DownW = loadT(p+".mlp.down_proj.weight", []int{h, cfg.Intermediate})
 			}
 		}
@@ -684,6 +725,26 @@ func LoadLlama(dir string) (model *LlamaModel, err error) {
 		m.PerLayerInputScale = 0.7071067811865476 // 2^-0.5
 		m.PerLayerProjScale = float32(1.0 / math.Sqrt(float64(h)))
 		m.EmbedPerLayerScale = float32(math.Sqrt(float64(hpl)))
+	}
+
+	// LongRoPE (Phi-4-mini): derive per-pair frequency factors and the
+	// attention scale from rope_scaling + context expansion. HF picks
+	// long_factor when the configured context exceeds the trained one, and
+	// scales cos/sin by sqrt(1 + ln(factor)/ln(original_max)).
+	if rs := cfg.RopeScaling; rs != nil && rs.Type == "longrope" {
+		original, expanded := cfg.OriginalMaxPositionEmbeddings, cfg.MaxSeqLen
+		factors := rs.ShortFactor
+		if original > 0 && expanded > original {
+			factors = rs.LongFactor
+			f := float64(expanded) / float64(original)
+			m.ropeAttnScale = float32(math.Sqrt(1 + math.Log(f)/math.Log(float64(original))))
+		}
+		if len(factors) > 0 {
+			m.ropeFactors = make([]float32, len(factors))
+			for i, v := range factors {
+				m.ropeFactors[i] = float32(v)
+			}
+		}
 	}
 
 	// Pre-compute RoPE frequencies
@@ -1138,11 +1199,7 @@ func (m *LlamaModel) runLegacyCPUToken(st *cpuTokenState, tokID, pos int, embedd
 				applyRoPEPartial(k, freqs, pos, layerKVHeads, layerHeadDim, rotHalf)
 			}
 		} else {
-			freqs := m.ensureRoPE(pos)
-			applyRoPE(q, freqs, pos, numHeads, layerHeadDim)
-			if k != nil {
-				applyRoPE(k, freqs, pos, layerKVHeads, layerHeadDim)
-			}
+			m.applyRoPEQK(q, k, pos, numHeads, layerKVHeads, layerHeadDim)
 		}
 
 		if debugOpHook != nil {

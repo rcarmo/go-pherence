@@ -40,17 +40,25 @@ type byteLevelPretokenizer uint8
 const (
 	byteLevelDefault byteLevelPretokenizer = iota
 	byteLevelQwenSingleDigits
+	byteLevelGPT4o
 )
 
 const (
 	qwenDigitsRunRegex    = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+`
 	qwenSingleDigitSource = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 	qwenSingleDigitRegex  = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+`
+	// gpt4oSplitSource is the GPT-4o/Phi-4 Split pretokenizer as published in
+	// tokenizer.json (with the \s+(?!\S) lookahead). gpt4oSplitRegex is its
+	// RE2-safe form: the lookahead alternative is dropped and
+	// splitWhitespaceRuns emulates it, exactly as for the GPT-2 family.
+	gpt4oSplitSource = `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+	gpt4oSplitRegex  = `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+`
 )
 
 var (
 	qwenDigitsRunPattern   = regexp.MustCompile(qwenDigitsRunRegex)
 	qwenSingleDigitPattern = regexp.MustCompile(qwenSingleDigitRegex)
+	gpt4oSplitPattern      = regexp.MustCompile(gpt4oSplitRegex)
 )
 
 // Load loads a HuggingFace tokenizer.json.
@@ -231,6 +239,8 @@ func detectByteLevelPretokenizer(parts []struct {
 		switch part.Pattern.Regex {
 		case qwenSingleDigitSource, qwenSingleDigitRegex:
 			return byteLevelQwenSingleDigits
+		case gpt4oSplitSource, gpt4oSplitRegex:
+			return byteLevelGPT4o
 		}
 		if strings.Contains(part.Pattern.Regex, `|\p{N}|`) {
 			return byteLevelQwenSingleDigits
@@ -375,8 +385,13 @@ func isSpaceRun(s string) bool {
 }
 
 func (t *Tokenizer) byteLevelPattern() *regexp.Regexp {
-	if t != nil && t.byteLevelMode == byteLevelQwenSingleDigits {
-		return qwenSingleDigitPattern
+	if t != nil {
+		switch t.byteLevelMode {
+		case byteLevelQwenSingleDigits:
+			return qwenSingleDigitPattern
+		case byteLevelGPT4o:
+			return gpt4oSplitPattern
+		}
 	}
 	return qwenDigitsRunPattern
 }

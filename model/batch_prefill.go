@@ -221,8 +221,7 @@ func (g *GPUModel) prefillGPU(tokenIDs []int) []float32 {
 			} else {
 				qd := qSlice.Data()
 				kd := kSlice.Data()
-				applyRoPE(qd, freqs, pos, numHeads, headDim)
-				applyRoPE(kd, freqs, pos, numKVHeads, headDim)
+				m.applyRoPEQK(qd, kd, pos, numHeads, numKVHeads, headDim)
 				qSlice.MarkDirty()
 				kSlice.MarkDirty()
 			}

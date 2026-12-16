@@ -49,6 +49,11 @@ type LlamaModel struct {
 	RopeHalfSWA   int
 	RopeHalfFull  int
 	ropeState     *ropeCacheState
+	// ropeFactors are per-pair frequency divisors (LongRoPE long_factor); nil
+	// means the standard theta^(-2i/nDims) spectrum. ropeAttnScale multiplies
+	// every cos/sin entry (LongRoPE attention scaling); 1 means no scaling.
+	ropeFactors   []float32
+	ropeAttnScale float32
 	Large         bool
 	Quantized     bool
 	OnTheFlyQuant bool

@@ -351,9 +351,7 @@ func (m *LlamaModel) prefillCPUHiddenRows(bHidden []float32, B int, kvCacheK, kv
 			}
 
 			// RoPE (standard path; Gemma4 dual-rope is excluded by eligibility).
-			freqs := m.ensureRoPE(pos)
-			applyRoPE(q, freqs, pos, numHeads, layerHeadDim)
-			applyRoPE(k, freqs, pos, layerKVHeads, layerHeadDim)
+			m.applyRoPEQK(q, k, pos, numHeads, layerKVHeads, layerHeadDim)
 
 			// KV append (plain caches only).
 			kvCacheK[l] = append(kvCacheK[l], k...)

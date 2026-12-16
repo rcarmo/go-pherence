@@ -46,6 +46,14 @@ type Config struct {
 	OrthrusBlockSize   int `json:"block_size"`
 	OrthrusMaskTokenID int `json:"mask_token_id"`
 
+	// PartialRotaryFactor rotates only the leading PartialRotaryFactor*HeadDim
+	// dimensions of each Q/K head (Phi-4/Phi-3 style); the tail passes through.
+	PartialRotaryFactor float64 `json:"partial_rotary_factor"`
+	// OriginalMaxPositionEmbeddings is the context the model was trained with;
+	// LongRoPE attention scaling is derived from it vs MaxSeqLen.
+	OriginalMaxPositionEmbeddings int              `json:"original_max_position_embeddings"`
+	RopeScaling                   *RopeScalingJSON `json:"rope_scaling"`
+
 	QuantBits   int    `json:"-"`
 	QuantGroup  int    `json:"-"`
 	QuantSym    bool   `json:"-"`
@@ -56,6 +64,16 @@ type Config struct {
 	MoEIntermediate   int  `json:"moe_intermediate_size"`
 	DecoderSparseStep int  `json:"decoder_sparse_step"`
 	NormTopKProb      bool `json:"norm_topk_prob"`
+}
+
+// RopeScalingJSON captures the Hugging Face rope_scaling object. Phi-4-mini
+// uses type "longrope" with per-pair long_factor/short_factor arrays; the
+// length of either array equals the rotary dimension (not half of head dim).
+type RopeScalingJSON struct {
+	Type        string    `json:"type"`
+	LongFactor  []float64 `json:"long_factor"`
+	ShortFactor []float64 `json:"short_factor"`
+	Factor      float64   `json:"factor"`
 }
 
 func (c Config) HasNativeMTP() bool {

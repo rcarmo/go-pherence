@@ -93,11 +93,47 @@ func (m *LlamaModel) genericRoPEDims() (headDim, halfDim int) {
 	return headDim, headDim / 2
 }
 
+// ropeGeom returns the generic-path rotary geometry: effective head dim and
+// rotary pair count. Models with PartialRotaryFactor (Phi-4 style) rotate
+// only the leading PartialRotaryFactor*HeadDim dimensions; the tail passes
+// through untouched.
+func (m *LlamaModel) ropeGeom() (headDim, halfDim int) {
+	headDim, halfDim = m.genericRoPEDims()
+	if f := m.Config.PartialRotaryFactor; f > 0 && f < 1 {
+		rotDim := int(f * float64(headDim))
+		rotDim -= rotDim % 2
+		if rotDim > 0 && rotDim < headDim {
+			halfDim = rotDim / 2
+		}
+	}
+	return headDim, halfDim
+}
+
+// buildRoPETable builds the generic cos/sin rotary table. LongRoPE models
+// (Phi-4-mini) carry per-pair frequency factors and an attention scale that
+// multiplies every cos/sin entry. Partial-rotary models without explicit
+// factors still use the factors builder so the exponent divides by the rotary
+// dim rather than the full head dim.
+func (m *LlamaModel) buildRoPETable(maxSeq int) []float32 {
+	headDim, halfDim := m.ropeGeom()
+	var freqs []float32
+	if len(m.ropeFactors) > 0 || halfDim*2 < headDim {
+		freqs = buildRoPEFreqsWithFactors(maxSeq, halfDim, 2*halfDim, m.Config.RopeTheta, m.ropeFactors)
+	} else {
+		freqs = buildRoPEFreqs(maxSeq, halfDim, headDim, m.Config.RopeTheta)
+	}
+	if s := m.ropeAttnScale; s != 0 && s != 1 {
+		for i := range freqs {
+			freqs[i] *= s
+		}
+	}
+	return freqs
+}
+
 func (m *LlamaModel) precomputeRoPE() {
-	headDim, halfDim := m.genericRoPEDims()
 	state := m.ensureRoPEState()
 	state.mu.Lock()
-	m.RopeFreqs = buildRoPEFreqs(initialRoPESeqLen(m.Config.MaxSeqLen), halfDim, headDim, m.Config.RopeTheta)
+	m.RopeFreqs = m.buildRoPETable(initialRoPESeqLen(m.Config.MaxSeqLen))
 	state.mu.Unlock()
 }
 
@@ -105,7 +141,7 @@ func (m *LlamaModel) ensureRoPE(pos int) []float32 {
 	if m == nil || pos < 0 {
 		return nil
 	}
-	headDim, halfDim := m.genericRoPEDims()
+	_, halfDim := m.ropeGeom()
 	state := m.ensureRoPEState()
 	state.mu.RLock()
 	freqs := m.RopeFreqs
@@ -119,7 +155,7 @@ func (m *LlamaModel) ensureRoPE(pos int) []float32 {
 	covered = ropePositions(m.RopeFreqs, halfDim)
 	if covered <= pos {
 		seqLen := nextRoPESeqLen(covered, pos+1, m.Config.MaxSeqLen)
-		m.RopeFreqs = buildRoPEFreqs(seqLen, halfDim, headDim, m.Config.RopeTheta)
+		m.RopeFreqs = m.buildRoPETable(seqLen)
 	}
 	return m.RopeFreqs
 }
@@ -332,4 +368,27 @@ func applyRoPE(x, freqs []float32, pos, numHeads, headDim int) {
 
 func applyRoPEPartial(x, freqs []float32, pos, numHeads, headDim, rotHalf int) {
 	llmops.ApplyRoPEPartial(x, freqs, pos, numHeads, headDim, rotHalf)
+}
+
+func buildRoPEFreqsWithFactors(maxSeq, halfDim, nDims int, theta float64, factors []float32) []float32 {
+	return simd.BuildRoPEFreqsWithFactors(maxSeq, halfDim, nDims, theta, factors)
+}
+
+// applyRoPEQK applies rotary embeddings in place to Q and, when present, K.
+// Partial-rotary models (Phi-4 style) rotate only the leading rotary
+// dimensions; the head tail passes through. Gemma4 has its own dual-table
+// path and does not use this helper.
+func (m *LlamaModel) applyRoPEQK(q, k []float32, pos, numHeads, numKVHeads, headDim int) {
+	freqs := m.ensureRoPE(pos)
+	if _, halfDim := m.ropeGeom(); halfDim*2 < headDim {
+		applyRoPEPartial(q, freqs, pos, numHeads, headDim, halfDim)
+		if k != nil {
+			applyRoPEPartial(k, freqs, pos, numKVHeads, headDim, halfDim)
+		}
+		return
+	}
+	applyRoPE(q, freqs, pos, numHeads, headDim)
+	if k != nil {
+		applyRoPE(k, freqs, pos, numKVHeads, headDim)
+	}
 }
