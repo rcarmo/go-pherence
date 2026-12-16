@@ -1060,7 +1060,9 @@ func (m *LlamaModel) runLegacyCPUToken(st *cpuTokenState, tokID, pos int, embedd
 				return 0, nil, false, fmt.Errorf("legacy CPU token pos %d layer %d: GGUF Q projection failed", pos, l)
 			}
 		} else {
-			m.mv(q, hidden, layer.QW.Data(), h, qDim)
+			if layer.QWbf == nil || !m.mvBF16(q, hidden, layer.QWbf) {
+				m.mv(q, hidden, layer.QW.Data(), h, qDim)
+			}
 		}
 
 		// K, V: only compute for HasKV layers; shared layers reuse source KV cache
@@ -1111,11 +1113,15 @@ func (m *LlamaModel) runLegacyCPUToken(st *cpuTokenState, tokID, pos int, embedd
 				if layer.KW == nil {
 					return 0, nil, false, fmt.Errorf("legacy CPU token pos %d layer %d: missing dense K projection", pos, l)
 				}
-				m.mv(k, hidden, layer.KW.Data(), h, layerKVDim)
+				if layer.KWbf == nil || !m.mvBF16(k, hidden, layer.KWbf) {
+					m.mv(k, hidden, layer.KW.Data(), h, layerKVDim)
+				}
 				if cfg.AttentionKEqV && (layer.VW == nil || layer.VW == layer.KW) {
 					copy(v, k)
 				} else if layer.VW != nil {
-					m.mv(v, hidden, layer.VW.Data(), h, layerKVDim)
+					if layer.VWbf == nil || !m.mvBF16(v, hidden, layer.VWbf) {
+						m.mv(v, hidden, layer.VW.Data(), h, layerKVDim)
+					}
 				} else {
 					return 0, nil, false, fmt.Errorf("legacy CPU token pos %d layer %d: missing dense V projection", pos, l)
 				}
@@ -1267,7 +1273,9 @@ func (m *LlamaModel) runLegacyCPUToken(st *cpuTokenState, tokID, pos int, embedd
 				return 0, nil, false, fmt.Errorf("legacy CPU token pos %d layer %d: GGUF output projection failed", pos, l)
 			}
 		} else {
-			m.mv(oOut, attnOut, layer.OW.Data(), qDim, h)
+			if layer.OWbf == nil || !m.mvBF16(oOut, attnOut, layer.OWbf) {
+				m.mv(oOut, attnOut, layer.OW.Data(), qDim, h)
+			}
 		}
 		if debugOpHook != nil {
 			debugOpHook("cpu", pos, l, "o", oOut)
@@ -1357,8 +1365,12 @@ func (m *LlamaModel) runLegacyCPUToken(st *cpuTokenState, tokID, pos int, embedd
 					return 0, nil, false, fmt.Errorf("legacy CPU token pos %d layer %d: GGUF up projection failed", pos, l)
 				}
 			} else {
-				m.mv(gate, mlpInput, layer.GateW.Data(), h, layerInter)
-				m.mv(up, mlpInput, layer.UpW.Data(), h, layerInter)
+				if layer.GateWbf == nil || !m.mvBF16(gate, mlpInput, layer.GateWbf) {
+					m.mv(gate, mlpInput, layer.GateW.Data(), h, layerInter)
+				}
+				if layer.UpWbf == nil || !m.mvBF16(up, mlpInput, layer.UpWbf) {
+					m.mv(up, mlpInput, layer.UpW.Data(), h, layerInter)
+				}
 			}
 
 			if cfg.ModelType == "gemma3_text" {
@@ -1399,7 +1411,9 @@ func (m *LlamaModel) runLegacyCPUToken(st *cpuTokenState, tokID, pos int, embedd
 					return 0, nil, false, fmt.Errorf("legacy CPU token pos %d layer %d: GGUF down projection failed", pos, l)
 				}
 			} else {
-				m.mv(down, gate, layer.DownW.Data(), layerInter, h)
+				if layer.DownWbf == nil || !m.mvBF16(down, gate, layer.DownWbf) {
+					m.mv(down, gate, layer.DownW.Data(), layerInter, h)
+				}
 			}
 		}
 

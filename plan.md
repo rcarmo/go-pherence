@@ -220,6 +220,82 @@ extending the GEBP cap-8 policy to the memory-bound paths without new
 idle-machine evidence.** (All measurements here were under external
 llama-server contention, load ~8–10 — medians only, per house methodology.)
 
+## BF16 decode weights for Phi-4: built, fixed, measured — NEGATIVE (2026-12-16)
+
+**Hypothesis**: decode is weight-bandwidth-bound (~15.2 GB F32/token for
+Phi-4-mini at ~760 ms/tok ≈ 20 GB/s vs a ~40 GB/s roofline), so streaming
+native-BF16 copies (7.6 GB/token) via a new parallel BF16 GEMV should ~halve
+decode time. **Verdict: falsified on this machine — BF16 is 1.6× SLOWER
+end-to-end. Kept as an opt-in `-bf16-weights` flag; default path unchanged.**
+
+### What was built
+
+- `backends/simd/runtime/bf16x8_arm64.s` — `bf16GemvRows8xAsm`: 8-row NEON
+  kernel; BF16 pairs widened inline (VSHL #16 even; VUSHR+VSHL odd), even/odd
+  partial sums in V0–V7/V16–V23, merged with FADD, hsummed via scalar FADDS.
+- `GemvRowsBF16Parallel` (gemv.go): deinterleaves x into xe/xo, rows split
+  across workers, 8-row fast path when `cols%8==0`, serial `GemvRowsBF16`
+  fallback otherwise (arm64 serial path uses the 4-row `bf16DotF32x4` because
+  `gemvRowsBF16x8` is amd64-only).
+- `model/bf16_decode.go`: `toBF16` (truncate; lossless for BF16-native
+  checkpoints), `BF16Weight`, `EnableBF16Decode` (copies of all 7 dense
+  projections + LM head; F32 retained for batched prefill; +~2 B/param RSS),
+  `mvBF16`; `LlamaModel.UseBF16Decode`/`LMHeadBF16`, per-layer `*Wbf` fields.
+- `cmd/llm/llmgen`: `-bf16-weights` flag. Tests: kernel parity vs float64
+  reference, parallel-vs-serial parity (tolerance; exact on the cols%8!=0
+  fallback), structured + single-row regression tests.
+
+### The kernel bug: scalar FP writes clobber the vector register (IMPORTANT)
+
+The first kernel failed parity on rows 3/4 with values that looked like
+cross-talk. After extensive isolation (single-WORD merge tests, lane dumps,
+`dotRowsx4` sanity — all individually correct), the root cause:
+
+**On this core, a scalar FP write to `Fn` (FMOVS/FADDS) overwrites `Vn[31:0]`
+AND zeroes `Vn[127:32]`.** The hsum section used F4/F9 as accumulators for all
+eight rows: row 0's `FMOVS R12, F4` zeroed V4's upper lanes *before* row 4's
+hsum read V4, and row 4's own F4 write destroyed its own source mid-hsum —
+row 4 returned lane-0-only. Proven directly: V4=[10,20,30,40] + `FMOVS(99)→F4`
+→ V4=[99,0,0,0]. **Fix: hsum accumulators moved to F13/F14** (V13/V14 unused
+in the kernel, so the clobber is harmless). All parity tests pass; do NOT
+"simplify" back to F4/F9 (comment in the .s file).
+
+Secondary discovery: a leftover DEBUG2 block in the kernel wrote 64 B past
+`out` (heap corruption that polluted earlier observations — V20pre=[5,5,5,5]
+etc.). Removed; `.s` files with a leading `//go:build` line are silently
+dropped by `go list` (use `_arm64.s` naming); asm functions need bodyless Go
+decls; the runtime package is named `simd`, not `runtime`.
+
+### Performance verdict (idle machine, load <2, 3-round medians)
+
+| | F32 | BF16 (12w) | BF16 (cap-8) |
+|---|---|---|---|
+| phi4 ms/tok (32 tok) | **757–762** | 1237–1243 | 1528–1615 |
+
+- **cap-8 made it WORSE** (reverted): the 3072×3072 "8-worker peak" (22.7 GB/s
+  vs 7.7 at 12w) was an **L3-residency artifact** — 18.9 MB fits in L3,
+  end-to-end streams 7.6 GB from DRAM where more workers = more MLP. The LM
+  head (1.2 GB, DRAM-resident) confirms: 12w = 38.6 GB/s vs 8w = 27.2 GB/s.
+- **The kill shot**: at the DRAM-resident LM head shape, BF16 achieves
+  **38.6 GB/s vs F32's 39.9 GB/s** — BF16 moves half the bytes but its
+  ~0.83 inst/weight (inline widening) vs F32's ~0.50 cancels the bandwidth
+  advantage entirely. Even in the optimal regime BF16 cannot beat F32 here;
+  decode is instruction/effective-bandwidth limited, not raw-bandwidth
+  limited, and per-call deinterleave+alloc overhead tips it further.
+- GOMAXPROCS=1: F32 1146 ms/tok; BF16 2131 (serial fallback — slow 4-row
+  path, `gemvRowsBF16x8` is amd64-only). Single-thread kernel bench (L3
+  shapes) had BF16 *faster* per call (1.58 vs 2.06 ms) — all kernel benches
+  are L3 artifacts; only the LM-head bench is DRAM-representative.
+- **Flaky crash watch item**: one run (GOGC=off) produced garbled output +
+  a `sgemmNTBlockedParallelTo` goroutine dump; 5 subsequent runs clean, and
+  the binary md5-matched the clean runs. Not reproduced ⇒ not fixed, per
+  house rule; counts toward the SIGBUS watch item (2 prior occurrences).
+
+**Do not re-attempt BF16 decode weights on this machine without evidence that
+the F32 GEMV path has been made instruction-competitive first** (e.g. a wider
+F32 kernel or prepacked activations); the bandwidth halving is real but the
+widening overhead eats it.
+
 ## Status: parity complete + ~3× CPU optimization (NEON/ASIMD, arm64)
 
 The port matches the C reference (antirez/cohere-asr.c @ 41d2e04) **exactly** on

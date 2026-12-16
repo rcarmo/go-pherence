@@ -214,9 +214,15 @@ func (m *LlamaModel) LMHeadLogitsInto(logits, hidden []float32) error {
 	}
 	// logits[v] = hidden · lmData[v]; parallelized across the (large) vocab
 	// dimension. Numerically identical to the per-row dot fallback below.
-	if !simd.GemvRowsParallel(logits, hidden, lmData, vocab, h) {
-		for v := 0; v < vocab; v++ {
-			logits[v] = simdDot(hidden, lmData[v*h:(v+1)*h])
+	bf16Done := false
+	if m.UseBF16Decode && m.LMHeadBF16 != nil && len(m.LMHeadBF16.Data) == want {
+		bf16Done = simd.GemvRowsBF16Parallel(logits, hidden, m.LMHeadBF16.Data, vocab, h)
+	}
+	if !bf16Done {
+		if !simd.GemvRowsParallel(logits, hidden, lmData, vocab, h) {
+			for v := 0; v < vocab; v++ {
+				logits[v] = simdDot(hidden, lmData[v*h:(v+1)*h])
+			}
 		}
 	}
 	applyLlamaFinalLogitSoftcap(logits, m.Config.FinalLogitSoftcapping)

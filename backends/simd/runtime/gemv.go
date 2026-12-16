@@ -250,3 +250,93 @@ func GemvRowsBF16BF16Parallel(out []float32, x []uint16, w []uint16, rows, cols 
 	wg.Wait()
 	return true
 }
+
+// GemvRowsBF16Parallel computes out[rows] = W_bf16[rows,cols] · x[cols] with
+// F32 activations and native-BF16 weights, parallelized across CPU cores by
+// row. It halves the weight-streaming bandwidth of GemvRowsParallel for
+// bandwidth-bound decode; numerics follow GemvRowsBF16 (BF16 weights widened
+// inline, F32 accumulation, same 4-row kernel blocking).
+func GemvRowsBF16Parallel(out []float32, x []float32, w []uint16, rows, cols int) bool {
+	weightLen, ok := checked.MulInt(rows, cols)
+	if rows <= 0 || cols <= 0 || !ok || len(out) < rows || len(x) < cols || len(w) < weightLen {
+		return false
+	}
+	x = x[:cols]
+	nWorkers := runtime.GOMAXPROCS(0)
+	if rows < 256 || nWorkers <= 1 {
+		return GemvRowsBF16(out, x, w[:weightLen], rows, cols)
+	}
+	if nWorkers > rows/64 {
+		nWorkers = rows / 64
+	}
+	if nWorkers < 1 {
+		nWorkers = 1
+	}
+	if bf16Gemv8Fast && cols%8 == 0 {
+		// Fast path: 8-row NEON kernel on even/odd-deinterleaved F32
+		// activations. Weights stream as native BF16 (half the bytes of the
+		// F32 path); accumulation order differs from GemvRowsBF16, so results
+		// agree only within F32 rounding.
+		//
+		half := cols / 2
+		xe := make([]float32, half)
+		xo := make([]float32, half)
+		for i := 0; i < half; i++ {
+			xe[i] = x[2*i]
+			xo[i] = x[2*i+1]
+		}
+		chunk := (rows + nWorkers - 1) / nWorkers
+		var wg sync.WaitGroup
+		for i := 0; i < nWorkers; i++ {
+			start := i * chunk
+			end := start + chunk
+			if end > rows {
+				end = rows
+			}
+			if start >= end {
+				break
+			}
+			wg.Add(1)
+			go func(s, e int) {
+				defer wg.Done()
+				o := out[s:e]
+				ww := w[s*cols : e*cols]
+				n := e - s
+				row := 0
+				for ; row+8 <= n; row += 8 {
+					bf16GemvRows8xAsm(o[row:row+8], ww[row*cols:(row+8)*cols], xe, xo, half)
+				}
+				for ; row+4 <= n; row += 4 {
+					d0, d1, d2, d3 := bf16DotF32x4(ww[row*cols:(row+4)*cols], x, cols)
+					o[row], o[row+1], o[row+2], o[row+3] = d0, d1, d2, d3
+				}
+				for ; row < n; row++ {
+					o[row] = BF16DotF32(ww[row*cols:(row+1)*cols], x)
+				}
+			}(start, end)
+		}
+		wg.Wait()
+		return true
+	}
+	chunk := (rows + nWorkers - 1) / nWorkers
+	var wg sync.WaitGroup
+	for i := 0; i < nWorkers; i++ {
+		start := i * chunk
+		end := start + chunk
+		if end > rows {
+			end = rows
+		}
+		if start >= end {
+			break
+		}
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			// Inputs were validated above; the sub-slices cannot fail the
+			// per-worker bounds checks, so the bool is intentionally ignored.
+			GemvRowsBF16(out[s:e], x, w[s*cols:e*cols], e-s, cols)
+		}(start, end)
+	}
+	wg.Wait()
+	return true
+}

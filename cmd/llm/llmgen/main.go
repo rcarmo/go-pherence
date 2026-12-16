@@ -21,6 +21,7 @@ func main() {
 	gpuLayers := flag.Int("gpu-layers", 0, "number of layers on GPU (0=all)")
 	gpuKVMaxSeq := flag.Int("gpu-kv-max-seq", 0, "GPU KV cache sequence horizon (0=default 2048; lower values fit more layers for prompt smokes)")
 	turboQuant := flag.Bool("turbo-quant", false, "enable TurboQuant KV cache compression on CPU backend")
+	bf16Weights := flag.Bool("bf16-weights", false, "run decode GEMVs on BF16 weight copies (halves weight bandwidth; lossless for BF16-native checkpoints)")
 	speculative := flag.Bool("speculative", false, "enable opt-in stock-weight speculative decoding path (CPU backend)")
 	specBlock := flag.Int("speculative-block", 8, "speculative proposal block size")
 	specNGram := flag.Int("speculative-ngram", 4, "speculative prompt-lookup n-gram size")
@@ -90,6 +91,14 @@ func main() {
 		os.Exit(1)
 	}
 	m.EnableTurboQuant = *turboQuant
+	if *bf16Weights {
+		tBf := time.Now()
+		if err := m.EnableBF16Decode(); err != nil {
+			fmt.Fprintf(os.Stderr, "bf16 weights: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "BF16 decode weights built in %.2fs\n", time.Since(tBf).Seconds())
+	}
 	fmt.Printf("Loaded in %.2fs (%d layers, h=%d)\n", time.Since(t0).Seconds(),
 		m.Config.NumLayers, m.Config.HiddenSize)
 

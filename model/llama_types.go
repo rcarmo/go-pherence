@@ -18,6 +18,16 @@ type QuantWeight struct {
 	OutDim  int
 }
 
+// BF16Weight holds a projection weight in native BF16 (raw uint16) form,
+// row-major [OutDim, InDim], for bandwidth-bound decode GEMV: streaming
+// weights at 2 bytes instead of 4 halves per-token DRAM traffic. For
+// BF16-native checkpoints the F32→BF16 truncation round-trips losslessly.
+type BF16Weight struct {
+	Data   []uint16 // row-major [OutDim, InDim]
+	InDim  int
+	OutDim int
+}
+
 type LlamaConfig = common.Config
 
 // LlamaModel holds loaded weights for a LLaMA-style decoder.
@@ -39,6 +49,7 @@ type LlamaModel struct {
 	LMHead             *tensor.Tensor
 	LMHeadMLX          *mlx.QuantWeight
 	LMHeadGGUF         *gguf.QuantMatrix
+	LMHeadBF16         *BF16Weight
 	SuppressTokens     []int
 
 	Layers []LlamaLayer
@@ -57,6 +68,9 @@ type LlamaModel struct {
 	Large         bool
 	Quantized     bool
 	OnTheFlyQuant bool
+	// UseBF16Decode routes legacy-CPU decode GEMVs (and LM-head logits)
+	// through the native-BF16 weight copies built by EnableBF16Decode.
+	UseBF16Decode bool
 
 	EnableTurboQuant bool
 	TurboQuantConfig *kv.TurboQuantConfig
@@ -91,6 +105,9 @@ type LlamaLayer struct {
 
 	QWm, KWm, VWm, OWm   *mlx.QuantWeight
 	GateWm, UpWm, DownWm *mlx.QuantWeight
+
+	QWbf, KWbf, VWbf, OWbf  *BF16Weight
+	GateWbf, UpWbf, DownWbf *BF16Weight
 
 	GateW, UpW, DownW             *tensor.Tensor
 	GateWGGUF, UpWGGUF, DownWGGUF *gguf.QuantMatrix
