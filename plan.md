@@ -107,6 +107,14 @@ Progress checklist:
         `gebpMicroKernel` calls): no recurrence. Still not understood;
         keep watching — if it returns a 3rd time, build a stress harness and
         catch it under delve with the exact buffer addresses. Not a blocker.
+        **RESOLVED 2026-12-16**: a stress harness caught the 3rd occurrence
+        family — root cause is **environmental**: zram swap-in failure under
+        host memory pressure (llama-server cgroup growth + 18.5 GB phi-4
+        loads on a 62 GB box). `dmesg` showed `zram: Decompression failed!`
+        + `Read-error on swap-device` at the crash window; the arm64 kernels
+        are innocent victims (faulting pc = wherever a swapped-out f32 weight
+        page failed swap-in). See "SIGBUS watch item CLOSED" section below.
+        Closed — do not re-open without new evidence.
 
 ## Phi-4-mini-instruct support + arm64 runtime fixes (2026-12-15)
 
@@ -295,6 +303,90 @@ decls; the runtime package is named `simd`, not `runtime`.
 the F32 GEMV path has been made instruction-competitive first** (e.g. a wider
 F32 kernel or prepacked activations); the bandwidth halving is real but the
 widening overhead eats it.
+
+## Phi-4 hardening + SIGBUS watch item CLOSED: zram swap under memory pressure (2026-12-16)
+
+### Phi-4 correctness hardening
+
+- **Chat-template wrapping** (`prepareGenerateTokens`): phi3 checkpoints now
+  auto-wrap `<|user|>{prompt}<|end|><|assistant|>` (the checkpoint
+  tokenizer_config.json shape — no newlines), following the established
+  gemma4/qwen3 convention: wrap only when the tokenizer's InvVocab carries
+  the chat specials (`<|user|>`=200021, `<|end|>`=200020,
+  `<|assistant|>`=200019); a phi3 tokenizer without them is untouched.
+  `Generate` wraps internally, so every entry point is covered. Verified
+  end-to-end: instruct-style answers; prompt count = content + 3 special IDs.
+- **Golden output test** (`model/phi4_golden_test.go`): chat-wrapped
+  "What is the capital of France?" + 16 greedy tokens locked as exact IDs;
+  gated on `PHI4_MODEL_DIR` (default scratch path, skips when absent).
+  **Bit-stable across GOMAXPROCS 12/4/1** — single-writer-per-output-element
+  GEMV/attention keeps accumulation order fixed. Fast unit test
+  (`TestPhi3ChatTemplateWrapping`) pins the wrap IDs without weights.
+  **Environmentally fragile**: see the SIGBUS section below — an all-zero
+  golden failure under memory pressure is the environment, not a regression.
+- **LongRoPE + partial rotary numerically validated**
+  (`model/rope_phi4_test.go`): scalar reference transcribed from HF
+  (`rope_utils.py::_compute_longrope_parameters`,
+  `phi4_modeling.py::rotate_half`) vs the production path (`ropeGeom`,
+  `ensureRoPE`, `applyRoPEQK`): 8 positions × 48 pairs cos/sin + 2-head
+  rotation + tail pass-through, tol 2e-6 — PASS. Findings: (1) HF's
+  `_longrope_frequency_update` dynamic long/short switch is a **no-op** for
+  type "longrope" (`seq_len` explicitly unused — both branches register the
+  same long_factor-based inv_freq), so LoadLlama's static long-factor choice
+  matches HF exactly; (2) HF materializes `ext_factors` as float32 — the
+  reference must round `long_factor` through float32 or see ~2.4e-5 angle
+  error at pos=1000. Fixed the misleading `RopeScalingJSON` comment (factor
+  arrays are per rotary **pair**, rotary_dim/2 = 48, not "rotary dimension").
+
+### SIGBUS watch item (item 10) — ROOT CAUSE FOUND, CLOSED
+
+A 10-run golden-test stress loop reproduced the "unreproducible": **9/10
+failures** (all-zero generated tokens) plus, in the first loop, two SIGBUS
+crashes with the same signatures as the 2026-12-12/13 occurrences
+(`dotRowsx4Asm`, `sgemmNTTileFMA` workers).
+
+**Root cause: host memory overcommit + zram swap failure — not a code bug.**
+
+- `dmesg` at the crash window: `zram: Decompression failed! err=-6/-1` +
+  `Read-error on swap-device` (18:07:23/18:10:35) — exactly the SIGBUS runs;
+  `kswapd0: page allocation failure: order:0` + journald "Under memory
+  pressure" (18:13:02).
+- The box is overcommitted: llama-server (this session's inference server,
+  own cgroup, **52 GB limit**) grew 30→40.6 GB across the day; a phi-4 test
+  load is 18.5 GB RSS (7.6 GB bf16 safetensors → f32; the f32 copies are
+  **anonymous, swappable** pages); host has 62 GB. 40.6 + 18.5 + cache > 62
+  → kswapd → zram → f32 weight pages swapped out → under pressure zram's own
+  allocations fail → corrupted/incomplete compressed slots → swap-in SIGBUS
+  (crashes) or silently bad/zero pages (garbage). NaN/zero logits then
+  cascade: token 0 → degenerate continuation → zeros forever.
+- **Not disk**: both shards scan with **zero 4K zero-pages**; sizes match HF
+  exactly; shard-2 sha256 identical across reads before/after drop_caches;
+  the cohere model still hashes `fa297096…1319e30` (known-good). AER
+  counters all zero; no NVMe errors.
+- **Not stale zram slots**: `swapoff/swapon` reset (systemd re-added at
+  priority -2) did not fix it; the trigger is pressure, not old slots.
+- **Recovery proof**: `drop_caches` + killing the stress loop → llmgen
+  coherent immediately; golden PASS (36 s) with llama-server back at ~31 GB.
+  Failure rate tracked llama-server growth: ~0% early (30 GB), 40% mid-day,
+  90% at 40.6 GB.
+- The BF16-session "flaky garbled run (GOGC=off)" and both prior SIGBUS
+  occurrences are the same environmental failure — GOGC=off raises heap
+  pressure, making swap-out more likely.
+
+**The arm64 kernels are innocent victims**: the faulting pc is wherever the
+read happened to be when a swapped-out f32 weight page failed swap-in. Do
+not "fix" the kernels.
+
+**Mitigations / rules going forward**
+- phi-4 golden/stress tests are **environmentally fragile on this box**: run
+  them only when llama-server's cgroup is small (<~35 GB) and nothing else
+  heavy is loading models. Check `dmesg` for zram/swap errors before blaming
+  code.
+- Structural follow-up (not done): the loader's bf16→f32 conversion doubles
+  RSS (7.6→15.2 GB anonymous). Keeping decode weights as mmap'd bf16 with
+  inline widening would make phi-4 pressure-tolerant; until then phi-4 on
+  this box shares RAM with a 52 GB-capped inference server and will
+  intermittently swap.
 
 ## Status: parity complete + ~3× CPU optimization (NEON/ASIMD, arm64)
 

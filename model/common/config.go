@@ -68,7 +68,8 @@ type Config struct {
 
 // RopeScalingJSON captures the Hugging Face rope_scaling object. Phi-4-mini
 // uses type "longrope" with per-pair long_factor/short_factor arrays; the
-// length of either array equals the rotary dimension (not half of head dim).
+// length of either array equals the rotary pair count (rotary_dim/2, i.e.
+// half of PartialRotaryFactor*head_dim), matching HF's inv_freq length.
 type RopeScalingJSON struct {
 	Type        string    `json:"type"`
 	LongFactor  []float64 `json:"long_factor"`

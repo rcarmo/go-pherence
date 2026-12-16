@@ -844,6 +844,30 @@ func (m *LlamaModel) prepareGenerateTokens(tokenIDs []int) []int {
 			tokenIDs = wrapped
 		}
 	}
+	// Phi-3/Phi-4 instruct chat template (checkpoint tokenizer_config.json):
+	// <|user|>{prompt}<|end|><|assistant|> — this template uses no newlines.
+	// Wrap only when the tokenizer actually carries the chat specials, so a
+	// phi3 tokenizer without them is left untouched.
+	if cfg.ModelType == "phi3" && m.Tok != nil {
+		userID, endID, assistantID := -1, -1, -1
+		for id, tok := range m.Tok.InvVocab {
+			switch tok {
+			case "<|user|>":
+				userID = id
+			case "<|end|>":
+				endID = id
+			case "<|assistant|>":
+				assistantID = id
+			}
+		}
+		if userID >= 0 && endID >= 0 && assistantID >= 0 {
+			wrapped := make([]int, 0, len(tokenIDs)+3)
+			wrapped = append(wrapped, userID)
+			wrapped = append(wrapped, tokenIDs...)
+			wrapped = append(wrapped, endID, assistantID)
+			tokenIDs = wrapped
+		}
+	}
 	return tokenIDs
 }
 
