@@ -713,3 +713,37 @@ Stage 1 NEON exp ✓ (as built); Stage 2 packed GEMM ✓ (reused
 `silu_finish_arm64`); Stage 5 decode GEMV ✓ (logits via parallel Sdot, not
 `dotrowsx4_arm64`); Stage 6 BF16 widen ✓ (in `loader/safetensors`), scores@v
 deferred; Stage 7 verify/clean/commit — this revision.
+## Cohere Transcribe 2.0-nano support (2026-12-16)
+
+`model/cohereasrv2` now renders both pinned ASR v2 checkpoints: the full
+**2.0** (parity oracle, unchanged) and **2.0-nano**
+(`CohereLabs/cohere-transcribe-2.0-nano`, HF rev
+`d99838e261282b5198596c33d7a106ca66230ff0`, 456M params). The variants share
+every structural constant except encoder width (768 vs 1280), FFN intermediate
+(2304 vs 3840), encoder layers (24 vs 48), head dim (96 vs 160, still 8 heads),
+decoder layers (4 vs 8) and the word-boundary head layer (18 vs 24).
+
+- `config.go`: `Variant` registry + `Variants` (2.0, nano); `Check` keeps the
+  shared contract and requires the varying dims to match exactly one pinned
+  variant — anything else still fails explicitly at load. `NanoCheckpointPin`
+  records the HF revision.
+- `load.go`/`encoder.go`/`pack.go`: the encoder widths became Model fields
+  (`encH/encI/encD`) resolved from the matched variant; loaders are methods;
+  CTC/boundary tap capture reads the alignment config's layer indices instead
+  of hard-coded 8/24. Decoder path untouched (dims shared; layer count already
+  came from config).
+- Offline tests: `variant_test.go` + vendored real `config.json` fixtures under
+  `model/cohereasrv2/testdata/{2.0,nano}` — both fixtures accepted, unpinned
+  and mixed-variant configs rejected through `Check`/`LoadConfig`.
+- CLI: `cohere-transcribe -model-dir` and `diarize-transcribe -model` accept
+  either size; help text updated.
+
+**Verification:** 2B end-to-end output bit-identical pre/post refactor on the
+same WAV (text, 41 word timestamps, token count; `TestDecoderSequences` 35/35
+oracle tokens). `TestEncoderParity` failure unchanged and pre-existing (oracle
+mel inconsistency documented above; hs25/boundary means within run-to-run
+parallel-reduction noise of HEAD). Nano verified end-to-end against its own
+repo test clip (`en_us-1852__row_000300.wav`, sha256 `f9dbd128…2039`, weights
+sha256 `4b59b6ce…d14` == LFS oid): coherent transcript matching 2B's wording
+apart from the trailing citation, 41 monotonic word timestamps, encode 3.0s vs
+2B 9.0s, decode 1.6s vs 3.1s on this host; deterministic across runs.

@@ -39,44 +39,44 @@ func packExecutionWeights(m *Model) error {
 	var err error
 	for i := range m.enc {
 		l := &m.enc[i]
-		if l.ff1.gateP, err = packOne(l.ff1.gateW, EncInter, EncHidden); err != nil {
+		if l.ff1.gateP, err = packOne(l.ff1.gateW, m.encI, m.encH); err != nil {
 			return err
 		}
-		if l.ff1.upP, err = packOne(l.ff1.upW, EncInter, EncHidden); err != nil {
+		if l.ff1.upP, err = packOne(l.ff1.upW, m.encI, m.encH); err != nil {
 			return err
 		}
-		if l.ff1.downP, err = packOne(l.ff1.downW, EncHidden, EncInter); err != nil {
+		if l.ff1.downP, err = packOne(l.ff1.downW, m.encH, m.encI); err != nil {
 			return err
 		}
-		if l.self.qP, err = packOne(l.self.qW, EncHidden, EncHidden); err != nil {
+		if l.self.qP, err = packOne(l.self.qW, m.encH, m.encH); err != nil {
 			return err
 		}
-		if l.self.kP, err = packOne(l.self.kW, EncHidden, EncHidden); err != nil {
+		if l.self.kP, err = packOne(l.self.kW, m.encH, m.encH); err != nil {
 			return err
 		}
-		if l.self.vP, err = packOne(l.self.vW, EncHidden, EncHidden); err != nil {
+		if l.self.vP, err = packOne(l.self.vW, m.encH, m.encH); err != nil {
 			return err
 		}
-		if l.self.outP, err = packOne(l.self.outW, EncHidden, EncHidden); err != nil {
+		if l.self.outP, err = packOne(l.self.outW, m.encH, m.encH); err != nil {
 			return err
 		}
-		if l.pw1P, err = packOne(l.pw1W, 2*EncHidden, EncHidden); err != nil {
+		if l.pw1P, err = packOne(l.pw1W, 2*m.encH, m.encH); err != nil {
 			return err
 		}
-		if l.pw2P, err = packOne(l.pw2W, EncHidden, EncHidden); err != nil {
+		if l.pw2P, err = packOne(l.pw2W, m.encH, m.encH); err != nil {
 			return err
 		}
-		if l.ff2.gateP, err = packOne(l.ff2.gateW, EncInter, EncHidden); err != nil {
+		if l.ff2.gateP, err = packOne(l.ff2.gateW, m.encI, m.encH); err != nil {
 			return err
 		}
-		if l.ff2.upP, err = packOne(l.ff2.upW, EncInter, EncHidden); err != nil {
+		if l.ff2.upP, err = packOne(l.ff2.upW, m.encI, m.encH); err != nil {
 			return err
 		}
-		if l.ff2.downP, err = packOne(l.ff2.downW, EncHidden, EncInter); err != nil {
+		if l.ff2.downP, err = packOne(l.ff2.downW, m.encH, m.encI); err != nil {
 			return err
 		}
 	}
-	if m.bridgeP, err = packOne(m.bridge, DecHidden, EncHidden); err != nil {
+	if m.bridgeP, err = packOne(m.bridge, DecHidden, m.encH); err != nil {
 		return err
 	}
 	for i := range m.dec {
@@ -88,7 +88,7 @@ func packExecutionWeights(m *Model) error {
 			return err
 		}
 	}
-	if m.pre.outP, err = packOne(m.pre.outW, EncHidden, 4096); err != nil {
+	if m.pre.outP, err = packOne(m.pre.outW, m.encH, 4096); err != nil {
 		return err
 	}
 	if m.pre.conv3P, err = packOne(m.pre.conv3W, WordWidth, WordWidth); err != nil {
@@ -98,10 +98,10 @@ func packExecutionWeights(m *Model) error {
 		return err
 	}
 	if tw := m.timing; tw != nil {
-		if tw.ctcP, err = packOne(tw.ctcW, BlankID+1, EncHidden); err != nil {
+		if tw.ctcP, err = packOne(tw.ctcW, BlankID+1, m.encH); err != nil {
 			return err
 		}
-		if tw.encWP, err = packOne(tw.encW, WordWidth, EncHidden); err != nil {
+		if tw.encWP, err = packOne(tw.encW, WordWidth, m.encH); err != nil {
 			return err
 		}
 		if tw.melP, err = packOne(tw.melW, WordWidth, MelBands*5); err != nil {

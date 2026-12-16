@@ -35,7 +35,7 @@ type encoderScratch struct {
 	ropeT []float32
 }
 
-func (sc *encoderScratch) ensure(frames, t int) {
+func (sc *encoderScratch) ensure(m *Model, frames, t int) {
 	need := func(p *[]float32, n int) {
 		if cap(*p) < n {
 			*p = make([]float32, n)
@@ -47,38 +47,38 @@ func (sc *encoderScratch) ensure(frames, t int) {
 	t2 := (t1 + 1) / 2
 	need(&sc.sub1, t1*64*256)
 	need(&sc.sub2, t2*32*256)
-	need(&sc.x, t*EncHidden)
-	need(&sc.z, t*EncHidden)
-	need(&sc.u, t*EncInter)
-	need(&sc.v, t*EncInter)
-	need(&sc.q, t*EncHidden)
-	need(&sc.k, t*EncHidden)
-	need(&sc.val, t*EncHidden)
-	need(&sc.att, t*EncHidden)
+	need(&sc.x, t*m.encH)
+	need(&sc.z, t*m.encH)
+	need(&sc.u, t*m.encI)
+	need(&sc.v, t*m.encI)
+	need(&sc.q, t*m.encH)
+	need(&sc.k, t*m.encH)
+	need(&sc.val, t*m.encH)
+	need(&sc.att, t*m.encH)
 	if cap(sc.scores) < 8*t*t {
 		sc.scores = make([]float32, 8*t*t)
 	} else {
 		sc.scores = sc.scores[:8*t*t]
 	}
-	need(&sc.packedK, 8*((t/16)*EncHeadDim*16))
-	need(&sc.siluScratch, t*EncInter)
+	need(&sc.packedK, 8*((t/16)*m.encD*16))
+	need(&sc.siluScratch, t*m.encI)
 }
 
 // encodeTaps carries the auxiliary-head inputs captured during the encoder
 // pass for timed (timestamp) inference.
 type encodeTaps struct {
-	ctcScores   []float32 // [steps][BlankID+1], captured after layer 8
-	boundary    []float32 // [frames][2], captured after layer 24
+	ctcScores   []float32 // [steps][BlankID+1], captured after the alignment config's word-timestamp layer
+	boundary    []float32 // [frames][2], captured after the alignment config's word-boundary layer
 	steps       int
 	boundarySet bool
 
 	// captureHidden, when set, records encoder checkpoints for parity tests.
 	captureHidden bool
-	sub           []float32 // [steps][EncHidden], subsampler output
-	hs9           []float32 // [steps][EncHidden], after layer 8
-	hs25          []float32 // [steps][EncHidden], after layer 24
-	lastPreNorm   []float32 // [steps][EncHidden], after all layers, before final norm
-	lastPostNorm  []float32 // [steps][EncHidden], after final norm
+	sub           []float32 // [steps][encH], subsampler output
+	hs9           []float32 // [steps][encH], after the word-timestamp layer
+	hs25          []float32 // [steps][encH], after the word-boundary layer
+	lastPreNorm   []float32 // [steps][encH], after all layers, before final norm
+	lastPostNorm  []float32 // [steps][encH], after final norm
 }
 
 // session is one completed encode: the projected encoder output plus the
@@ -92,8 +92,9 @@ type session struct {
 }
 
 // encodeAudio runs the pre-encode conv stack, all encoder layers, and the
-// bridge projection. When taps != nil the CTC scores (after layer 8) and the
-// word-boundary logits (after layer 24) are captured for alignment.
+// bridge projection. When taps != nil the CTC scores (after the alignment
+// config's word-timestamp layer) and the word-boundary logits (after its
+// word-boundary layer) are captured for alignment.
 func (m *Model) encodeAudio(mel []float32, frames int, taps *encodeTaps) (*session, error) {
 	if frames <= 0 {
 		return nil, fmt.Errorf("cohereasrv2: empty mel input")
@@ -105,47 +106,49 @@ func (m *Model) encodeAudio(mel []float32, frames int, taps *encodeTaps) (*sessi
 		return nil, fmt.Errorf("cohereasrv2: input too short for subsampling")
 	}
 	sc := &encoderScratch{}
-	sc.ensure(frames, t)
+	sc.ensure(m, frames, t)
 	sc.ropeT = m.ropeEnc
+	ctcLayer := m.Config.Alignment.WordTimestampLayer
+	boundaryLayer := m.Config.Alignment.WordBoundaryLayer
 	steps := m.subsample(mel, frames, sc)
 	if taps != nil {
 		taps.steps = steps
 		if taps.captureHidden {
-			taps.sub = make([]float32, steps*EncHidden)
-			copy(taps.sub, sc.x[:steps*EncHidden])
+			taps.sub = make([]float32, steps*m.encH)
+			copy(taps.sub, sc.x[:steps*m.encH])
 		}
 	}
 	for i := range m.enc {
-		m.enc[i].run(sc, steps)
-		if taps != nil && taps.captureHidden && i == 8 {
-			taps.hs9 = make([]float32, steps*EncHidden)
-			copy(taps.hs9, sc.x[:steps*EncHidden])
+		m.enc[i].run(m, sc, steps)
+		if taps != nil && taps.captureHidden && i == ctcLayer {
+			taps.hs9 = make([]float32, steps*m.encH)
+			copy(taps.hs9, sc.x[:steps*m.encH])
 		}
-		if taps != nil && i == 8 {
+		if taps != nil && i == ctcLayer {
 			if err := m.captureCTC(sc.x, steps, taps); err != nil {
 				return nil, err
 			}
 		}
-		if taps != nil && taps.captureHidden && i == 24 {
-			taps.hs25 = make([]float32, steps*EncHidden)
-			copy(taps.hs25, sc.x[:steps*EncHidden])
+		if taps != nil && taps.captureHidden && i == boundaryLayer {
+			taps.hs25 = make([]float32, steps*m.encH)
+			copy(taps.hs25, sc.x[:steps*m.encH])
 		}
-		if taps != nil && i == 24 {
+		if taps != nil && i == boundaryLayer {
 			m.captureBoundary(mel, frames, sc.x, steps, taps)
 		}
 	}
 	if taps != nil && taps.captureHidden {
-		taps.lastPreNorm = make([]float32, steps*EncHidden)
-		copy(taps.lastPreNorm, sc.x[:steps*EncHidden])
+		taps.lastPreNorm = make([]float32, steps*m.encH)
+		copy(taps.lastPreNorm, sc.x[:steps*m.encH])
 	}
 	s := &session{m: m, t: steps}
 	s.projected = make([]float32, steps*DecHidden)
-	rmsNormRows(sc.z[:steps*EncHidden], sc.x[:steps*EncHidden], m.encNorm, steps, EncHidden, rmsEps)
+	rmsNormRows(sc.z[:steps*m.encH], sc.x[:steps*m.encH], m.encNorm, steps, m.encH, rmsEps)
 	if taps != nil && taps.captureHidden {
-		taps.lastPostNorm = make([]float32, steps*EncHidden)
-		copy(taps.lastPostNorm, sc.z[:steps*EncHidden])
+		taps.lastPostNorm = make([]float32, steps*m.encH)
+		copy(taps.lastPostNorm, sc.z[:steps*m.encH])
 	}
-	gemmRowsP(s.projected, sc.z[:steps*EncHidden], m.bridge, m.bridgeP, steps, DecHidden, EncHidden)
+	gemmRowsP(s.projected, sc.z[:steps*m.encH], m.bridge, m.bridgeP, steps, DecHidden, m.encH)
 	// Cross-attention keys and values do not change during generation. They
 	// are stored head-major [8][steps][128] so each decoder cross-attn head
 	// streams one contiguous block per token; the row-major layout reads 512B
@@ -182,13 +185,14 @@ func transposeHeadMajor(dst, src []float32, rows int) {
 	}
 }
 
-// captureCTC computes the auxiliary CTC scores from layer-8 encoder output.
+// captureCTC computes the auxiliary CTC scores from the word-timestamp
+// layer's encoder output.
 func (m *Model) captureCTC(x []float32, t int, taps *encodeTaps) error {
 	if m.timing == nil {
 		return fmt.Errorf("cohereasrv2: timing heads requested but not loaded")
 	}
 	out := make([]float32, t*(BlankID+1))
-	gemmRowsP(out, x[:t*EncHidden], m.timing.ctcW, m.timing.ctcP, t, BlankID+1, EncHidden)
+	gemmRowsP(out, x[:t*m.encH], m.timing.ctcW, m.timing.ctcP, t, BlankID+1, m.encH)
 	for i := 0; i < t; i++ {
 		row := out[i*(BlankID+1) : (i+1)*(BlankID+1)]
 		for j := range row {
@@ -199,15 +203,15 @@ func (m *Model) captureCTC(x []float32, t int, taps *encodeTaps) error {
 	return nil
 }
 
-// captureBoundary computes the word-boundary logits from layer-24 encoder
-// output and the raw log-mel matrix.
+// captureBoundary computes the word-boundary logits from the word-boundary
+// layer's encoder output and the raw log-mel matrix.
 func (m *Model) captureBoundary(mel []float32, frames int, x []float32, t int, taps *encodeTaps) {
 	tw := m.timing
 	if tw == nil {
 		return
 	}
 	z := make([]float32, t*WordWidth)
-	gemmRowsP(z, x[:t*EncHidden], tw.encW, tw.encWP, t, WordWidth, EncHidden)
+	gemmRowsP(z, x[:t*m.encH], tw.encW, tw.encWP, t, WordWidth, m.encH)
 
 	sub := windowRows(mel, frames, MelBands, 1)
 	hidden := make([]float32, frames*WordWidth)
@@ -241,7 +245,7 @@ func (m *Model) captureBoundary(mel []float32, frames int, x []float32, t int, t
 }
 
 // subsample runs the three stride-2 conv stages (the last two separable),
-// restores the checkpoint's channel-major frame order and projects 4096→1280.
+// restores the checkpoint's channel-major frame order and projects 4096→encH.
 // Returns the encoder step count.
 func (m *Model) subsample(mel []float32, frames int, sc *encoderScratch) int {
 	freq := MelBands
@@ -276,14 +280,14 @@ func (m *Model) subsample(mel []float32, frames int, sc *encoderScratch) int {
 		freq /= 2
 	}
 	// TRANSPOSE [t][16][256] → [t][256][16] channel-major, then project.
-	x := sc.x[:t*EncHidden]
+	x := sc.x[:t*m.encH]
 	tr := sc.sub2[:t*4096]
 	for i := 0; i < t*4096; i++ {
 		tr[i] = sc.sub1[(i/4096)*4096+(i%16)*256+(i/16)%256]
 	}
-	gemmRowsP(x, tr, m.pre.outW, m.pre.outP, t, EncHidden, 4096)
-	for i := 0; i < t*EncHidden; i++ {
-		x[i] += m.pre.outB[i%EncHidden]
+	gemmRowsP(x, tr, m.pre.outW, m.pre.outP, t, m.encH, 4096)
+	for i := 0; i < t*m.encH; i++ {
+		x[i] += m.pre.outB[i%m.encH]
 	}
 	return t
 }
@@ -345,25 +349,25 @@ func pointwise(dst, src []float32, t, channels int, kern, bias, packed []float32
 	}
 }
 
-func (l encLayer) run(sc *encoderScratch, t int) {
-	w := EncHidden
+func (l encLayer) run(m *Model, sc *encoderScratch, t int) {
+	w := m.encH
 	// FF1
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.ff1.norm, t, w, rmsEps)
-	gemmRowsP(sc.u[:t*EncInter], sc.z[:t*w], l.ff1.gateW, l.ff1.gateP, t, EncInter, w)
-	gemmRowsP(sc.v[:t*EncInter], sc.z[:t*w], l.ff1.upW, l.ff1.upP, t, EncInter, w)
-	addBiasInPlace(sc.u[:t*EncInter], l.ff1.gateB)
-	addBiasInPlace(sc.v[:t*EncInter], l.ff1.upB)
-	siluGateInPlace(sc.u[:t*EncInter], sc.v[:t*EncInter], sc.siluScratch[:t*EncInter], t, EncInter)
-	gemmRowsP(sc.z[:t*w], sc.u[:t*EncInter], l.ff1.downW, l.ff1.downP, t, w, EncInter)
+	gemmRowsP(sc.u[:t*m.encI], sc.z[:t*w], l.ff1.gateW, l.ff1.gateP, t, m.encI, w)
+	gemmRowsP(sc.v[:t*m.encI], sc.z[:t*w], l.ff1.upW, l.ff1.upP, t, m.encI, w)
+	addBiasInPlace(sc.u[:t*m.encI], l.ff1.gateB)
+	addBiasInPlace(sc.v[:t*m.encI], l.ff1.upB)
+	siluGateInPlace(sc.u[:t*m.encI], sc.v[:t*m.encI], sc.siluScratch[:t*m.encI], t, m.encI)
+	gemmRowsP(sc.z[:t*w], sc.u[:t*m.encI], l.ff1.downW, l.ff1.downP, t, w, m.encI)
 	scaleResidualAdd(sc.x[:t*w], sc.z[:t*w], l.ff1.downB, t, w, 0.5)
 	// Self-attention (encoder: 8 heads, no cache, no mask).
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.self.norm, t, w, rmsEps)
 	gemmRowsP(sc.q[:t*w], sc.z[:t*w], l.self.qW, l.self.qP, t, w, w)
 	gemmRowsP(sc.k[:t*w], sc.z[:t*w], l.self.kW, l.self.kP, t, w, w)
 	gemmRowsP(sc.val[:t*w], sc.z[:t*w], l.self.vW, l.self.vP, t, w, w)
-	headNormRows(sc.q[:t*w], l.self.qN, t, EncHeadDim, EncHeads, 0, sc.ropeT)
-	headNormRows(sc.k[:t*w], l.self.kN, t, EncHeadDim, EncHeads, 0, sc.ropeT)
-	attend(sc.att[:t*w], sc.q[:t*w], sc.k[:t*w], sc.val[:t*w], t, t, EncHeadDim, 8, false, sc.scores, sc.packedK)
+	headNormRows(sc.q[:t*w], l.self.qN, t, m.encD, EncHeads, 0, sc.ropeT)
+	headNormRows(sc.k[:t*w], l.self.kN, t, m.encD, EncHeads, 0, sc.ropeT)
+	attend(sc.att[:t*w], sc.q[:t*w], sc.k[:t*w], sc.val[:t*w], t, t, m.encD, 8, false, sc.scores, sc.packedK)
 	gemmRowsP(sc.z[:t*w], sc.att[:t*w], l.self.outW, l.self.outP, t, w, w)
 	biasResidualAdd(sc.x[:t*w], sc.z[:t*w], l.self.outB, t, w)
 	// Conv module.
@@ -375,12 +379,12 @@ func (l encLayer) run(sc *encoderScratch, t int) {
 	biasResidualAdd(sc.x[:t*w], sc.z[:t*w], l.pw2B, t, w)
 	// FF2
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.ff2.norm, t, w, rmsEps)
-	gemmRowsP(sc.u[:t*EncInter], sc.z[:t*w], l.ff2.gateW, l.ff2.gateP, t, EncInter, w)
-	gemmRowsP(sc.v[:t*EncInter], sc.z[:t*w], l.ff2.upW, l.ff2.upP, t, EncInter, w)
-	addBiasInPlace(sc.u[:t*EncInter], l.ff2.gateB)
-	addBiasInPlace(sc.v[:t*EncInter], l.ff2.upB)
-	siluGateInPlace(sc.u[:t*EncInter], sc.v[:t*EncInter], sc.siluScratch[:t*EncInter], t, EncInter)
-	gemmRowsP(sc.z[:t*w], sc.u[:t*EncInter], l.ff2.downW, l.ff2.downP, t, w, EncInter)
+	gemmRowsP(sc.u[:t*m.encI], sc.z[:t*w], l.ff2.gateW, l.ff2.gateP, t, m.encI, w)
+	gemmRowsP(sc.v[:t*m.encI], sc.z[:t*w], l.ff2.upW, l.ff2.upP, t, m.encI, w)
+	addBiasInPlace(sc.u[:t*m.encI], l.ff2.gateB)
+	addBiasInPlace(sc.v[:t*m.encI], l.ff2.upB)
+	siluGateInPlace(sc.u[:t*m.encI], sc.v[:t*m.encI], sc.siluScratch[:t*m.encI], t, m.encI)
+	gemmRowsP(sc.z[:t*w], sc.u[:t*m.encI], l.ff2.downW, l.ff2.downP, t, w, m.encI)
 	scaleResidualAdd(sc.x[:t*w], sc.z[:t*w], l.ff2.downB, t, w, 0.5)
 }
 

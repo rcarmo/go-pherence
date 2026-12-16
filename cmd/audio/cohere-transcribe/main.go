@@ -1,6 +1,7 @@
 // Command cohere-transcribe runs Cohere Transcribe 2.0 (cohere_asr_v2)
-// entirely in native Go: log-mel frontend, 48-layer encoder, CTC/boundary
-// heads and the cross-attention decoder, with optional word timestamps.
+// entirely in native Go: log-mel frontend, subsampled Conformer encoder,
+// CTC/boundary heads and the cross-attention decoder, with optional word
+// timestamps. Both pinned sizes (2.0 and 2.0-nano) are accepted via -model-dir.
 package main
 
 import (
@@ -49,7 +50,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("cohere-transcribe", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var opts options
-	fs.StringVar(&opts.modelDir, "model-dir", "", "Hugging Face Cohere Transcribe 2.0 model directory")
+	fs.StringVar(&opts.modelDir, "model-dir", "", "Hugging Face Cohere Transcribe 2.0 model directory (2.0 or 2.0-nano)")
 	fs.Var(&opts.audios, "audio", "Input mono/stereo PCM WAV (resampled natively to 16 kHz); repeatable")
 	fs.StringVar(&opts.language, "language", "auto", "Language code or name (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh, auto)")
 	fs.BoolVar(&opts.clean, "clean", false, "Clean transcript mode (default verbatim)")

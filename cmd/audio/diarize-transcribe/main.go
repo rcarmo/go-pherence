@@ -47,7 +47,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	var opts options
 	fs.StringVar(&opts.whoDir, "who", "", "Who native model directory (who-convert output)")
-	fs.StringVar(&opts.modelDir, "model", "", "Cohere Transcribe 2.0 model directory")
+	fs.StringVar(&opts.modelDir, "model", "", "Cohere Transcribe 2.0 model directory (2.0 or 2.0-nano)")
 	fs.StringVar(&opts.audioPath, "audio", "", "Input audio: PCM WAV, or MP3/M4A/MP4/MOV/FLAC/OGG/OPUS decoded via ffmpeg")
 	fs.StringVar(&opts.out, "out", "", "Output base path; writes <out>.vtt and <out>.json (default: audio stem)")
 	fs.StringVar(&opts.language, "language", "auto", "Transcription language (code, name, or auto)")

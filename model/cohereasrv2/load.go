@@ -13,6 +13,9 @@ import (
 
 // Pinned graph constants. They mirror the reference contract exactly; a
 // checkpoint that disagrees fails at load instead of silently changing shape.
+// The Enc* entries are the 2.0 variant's widths, kept for compatibility and
+// documentation; the renderable widths come from the resolved Variant
+// (Model.encH/encI/encD) because nano differs.
 const (
 	VocabSize   = 16384
 	DecHidden   = 1024
@@ -37,6 +40,12 @@ type Model struct {
 	Config Config
 	Vocab  []string // [VocabSize] token strings with ▁ already mapped to space
 	source weights.Source
+
+	// Variant-resolved encoder widths (set in Load from the matched
+	// Variant; Check guarantees a match before Load renders anything).
+	encH int // encoder hidden width
+	encI int // encoder FFN intermediate width
+	encD int // encoder attention head dim
 
 	pre     preEncodeWeights
 	enc     []encLayer
@@ -175,6 +184,8 @@ func Load(modelDir string, timed bool) (*Model, error) {
 		return nil, err
 	}
 	m := &Model{Config: cfg, source: source}
+	v, _ := cfg.matchVariant() // Check already rejected non-matching configs
+	m.encH, m.encI, m.encD = v.EncHidden, v.EncInter, v.EncHeadDim
 
 	vocab, err := loadVocabulary(modelDir)
 	if err != nil {
@@ -185,15 +196,15 @@ func Load(modelDir string, timed bool) (*Model, error) {
 	if err := m.loadPreEncode(source); err != nil {
 		return fail(err)
 	}
-	m.enc, err = loadEncoderLayers(source, cfg.Encoder.NumHiddenLayers)
+	m.enc, err = m.loadEncoderLayers(source, cfg.Encoder.NumHiddenLayers)
 	if err != nil {
 		return fail(err)
 	}
-	m.encNorm, err = getF32(source, "encoder.final_norm.weight", EncHidden)
+	m.encNorm, err = getF32(source, "encoder.final_norm.weight", m.encH)
 	if err != nil {
 		return fail(err)
 	}
-	m.bridge, err = getF32(source, "transf_decoder._decoder.encoder_bridge.weight", DecHidden, EncHidden)
+	m.bridge, err = getF32(source, "transf_decoder._decoder.encoder_bridge.weight", DecHidden, m.encH)
 	if err != nil {
 		return fail(err)
 	}
@@ -210,16 +221,14 @@ func Load(modelDir string, timed bool) (*Model, error) {
 		return fail(err)
 	}
 	if timed {
-		tw, err := loadTimingWeights(source, modelDir)
-		if err != nil {
+		if err := m.loadTimingWeights(source, modelDir); err != nil {
 			return fail(err)
 		}
-		m.timing = tw
 	}
 	if err := packExecutionWeights(m); err != nil {
 		return fail(err)
 	}
-	m.ropeEnc = buildRoPETable(512, EncHeadDim)
+	m.ropeEnc = buildRoPETable(512, m.encD)
 	m.ropeDec = buildRoPETable(1024, 128)
 	return m, nil
 }
@@ -299,131 +308,131 @@ func (m *Model) loadPreEncode(source weights.Source) error {
 	if err != nil {
 		return err
 	}
-	m.pre.outW, err = getF32(source, "encoder.pre_encode.out.weight", EncHidden, 4096)
+	m.pre.outW, err = getF32(source, "encoder.pre_encode.out.weight", m.encH, 4096)
 	if err != nil {
 		return err
 	}
-	m.pre.outB, err = getF32(source, "encoder.pre_encode.out.bias", EncHidden)
+	m.pre.outB, err = getF32(source, "encoder.pre_encode.out.bias", m.encH)
 	return err
 }
 
-func loadEncoderLayers(source weights.Source, n int) ([]encLayer, error) {
+func (m *Model) loadEncoderLayers(source weights.Source, n int) ([]encLayer, error) {
 	layers := make([]encLayer, 0, n)
 	for i := 0; i < n; i++ {
 		p := fmt.Sprintf("encoder.layers.%d.", i)
 		var l encLayer
 		var err error
-		l.ff1.norm, err = getF32(source, p+"norm_feed_forward1.weight", EncHidden)
+		l.ff1.norm, err = getF32(source, p+"norm_feed_forward1.weight", m.encH)
 		if err != nil {
 			return nil, err
 		}
-		if l.ff1.gateW, err = getF32(source, p+"feed_forward1.gate_proj.weight", EncInter, EncHidden); err != nil {
+		if l.ff1.gateW, err = getF32(source, p+"feed_forward1.gate_proj.weight", m.encI, m.encH); err != nil {
 			return nil, err
 		}
-		if l.ff1.gateB, err = getF32(source, p+"feed_forward1.gate_proj.bias", EncInter); err != nil {
+		if l.ff1.gateB, err = getF32(source, p+"feed_forward1.gate_proj.bias", m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff1.upW, err = getF32(source, p+"feed_forward1.up_proj.weight", EncInter, EncHidden); err != nil {
+		if l.ff1.upW, err = getF32(source, p+"feed_forward1.up_proj.weight", m.encI, m.encH); err != nil {
 			return nil, err
 		}
-		if l.ff1.upB, err = getF32(source, p+"feed_forward1.up_proj.bias", EncInter); err != nil {
+		if l.ff1.upB, err = getF32(source, p+"feed_forward1.up_proj.bias", m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff1.downW, err = getF32(source, p+"feed_forward1.down_proj.weight", EncHidden, EncInter); err != nil {
+		if l.ff1.downW, err = getF32(source, p+"feed_forward1.down_proj.weight", m.encH, m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff1.downB, err = getF32(source, p+"feed_forward1.down_proj.bias", EncHidden); err != nil {
+		if l.ff1.downB, err = getF32(source, p+"feed_forward1.down_proj.bias", m.encH); err != nil {
 			return nil, err
 		}
-		l.ff2.norm, err = getF32(source, p+"norm_feed_forward2.weight", EncHidden)
+		l.ff2.norm, err = getF32(source, p+"norm_feed_forward2.weight", m.encH)
 		if err != nil {
 			return nil, err
 		}
-		if l.ff2.gateW, err = getF32(source, p+"feed_forward2.gate_proj.weight", EncInter, EncHidden); err != nil {
+		if l.ff2.gateW, err = getF32(source, p+"feed_forward2.gate_proj.weight", m.encI, m.encH); err != nil {
 			return nil, err
 		}
-		if l.ff2.gateB, err = getF32(source, p+"feed_forward2.gate_proj.bias", EncInter); err != nil {
+		if l.ff2.gateB, err = getF32(source, p+"feed_forward2.gate_proj.bias", m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff2.upW, err = getF32(source, p+"feed_forward2.up_proj.weight", EncInter, EncHidden); err != nil {
+		if l.ff2.upW, err = getF32(source, p+"feed_forward2.up_proj.weight", m.encI, m.encH); err != nil {
 			return nil, err
 		}
-		if l.ff2.upB, err = getF32(source, p+"feed_forward2.up_proj.bias", EncInter); err != nil {
+		if l.ff2.upB, err = getF32(source, p+"feed_forward2.up_proj.bias", m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff2.downW, err = getF32(source, p+"feed_forward2.down_proj.weight", EncHidden, EncInter); err != nil {
+		if l.ff2.downW, err = getF32(source, p+"feed_forward2.down_proj.weight", m.encH, m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff2.downB, err = getF32(source, p+"feed_forward2.down_proj.bias", EncHidden); err != nil {
+		if l.ff2.downB, err = getF32(source, p+"feed_forward2.down_proj.bias", m.encH); err != nil {
 			return nil, err
 		}
-		l.self.norm, err = getF32(source, p+"norm_self_att.weight", EncHidden)
+		l.self.norm, err = getF32(source, p+"norm_self_att.weight", m.encH)
 		if err != nil {
 			return nil, err
 		}
-		if l.self.qW, err = getF32(source, p+"self_attn.linear_q.weight", EncHidden, EncHidden); err != nil {
+		if l.self.qW, err = getF32(source, p+"self_attn.linear_q.weight", m.encH, m.encH); err != nil {
 			return nil, err
 		}
-		if l.self.kW, err = getF32(source, p+"self_attn.linear_k.weight", EncHidden, EncHidden); err != nil {
+		if l.self.kW, err = getF32(source, p+"self_attn.linear_k.weight", m.encH, m.encH); err != nil {
 			return nil, err
 		}
-		if l.self.vW, err = getF32(source, p+"self_attn.linear_v.weight", EncHidden, EncHidden); err != nil {
+		if l.self.vW, err = getF32(source, p+"self_attn.linear_v.weight", m.encH, m.encH); err != nil {
 			return nil, err
 		}
-		if l.self.qN, err = getF32(source, p+"self_attn.q_norm.weight", EncHeadDim); err != nil {
+		if l.self.qN, err = getF32(source, p+"self_attn.q_norm.weight", m.encD); err != nil {
 			return nil, err
 		}
-		if l.self.kN, err = getF32(source, p+"self_attn.k_norm.weight", EncHeadDim); err != nil {
+		if l.self.kN, err = getF32(source, p+"self_attn.k_norm.weight", m.encD); err != nil {
 			return nil, err
 		}
-		if l.self.outW, err = getF32(source, p+"self_attn.linear_out.weight", EncHidden, EncHidden); err != nil {
+		if l.self.outW, err = getF32(source, p+"self_attn.linear_out.weight", m.encH, m.encH); err != nil {
 			return nil, err
 		}
-		if l.self.outB, err = getF32(source, p+"self_attn.linear_out.bias", EncHidden); err != nil {
+		if l.self.outB, err = getF32(source, p+"self_attn.linear_out.bias", m.encH); err != nil {
 			return nil, err
 		}
-		l.normConv, err = getF32(source, p+"norm_conv.weight", EncHidden)
+		l.normConv, err = getF32(source, p+"norm_conv.weight", m.encH)
 		if err != nil {
 			return nil, err
 		}
-		if l.pw1W, err = getF32(source, p+"conv.pointwise_conv1.weight", 2*EncHidden, EncHidden, 1); err != nil {
+		if l.pw1W, err = getF32(source, p+"conv.pointwise_conv1.weight", 2*m.encH, m.encH, 1); err != nil {
 			return nil, err
 		}
-		if l.pw1B, err = getF32(source, p+"conv.pointwise_conv1.bias", 2*EncHidden); err != nil {
+		if l.pw1B, err = getF32(source, p+"conv.pointwise_conv1.bias", 2*m.encH); err != nil {
 			return nil, err
 		}
-		dwW, err := getF32(source, p+"conv.depthwise_conv.weight", EncHidden, 1, 9)
+		dwW, err := getF32(source, p+"conv.depthwise_conv.weight", m.encH, 1, 9)
 		if err != nil {
 			return nil, err
 		}
-		dwB, err := getF32(source, p+"conv.depthwise_conv.bias", EncHidden)
+		dwB, err := getF32(source, p+"conv.depthwise_conv.bias", m.encH)
 		if err != nil {
 			return nil, err
 		}
-		mu, err := getF32(source, p+"conv.batch_norm.running_mean", EncHidden)
+		mu, err := getF32(source, p+"conv.batch_norm.running_mean", m.encH)
 		if err != nil {
 			return nil, err
 		}
-		varVar, err := getF32(source, p+"conv.batch_norm.running_var", EncHidden)
+		varVar, err := getF32(source, p+"conv.batch_norm.running_var", m.encH)
 		if err != nil {
 			return nil, err
 		}
-		gain, err := getF32(source, p+"conv.batch_norm.weight", EncHidden)
+		gain, err := getF32(source, p+"conv.batch_norm.weight", m.encH)
 		if err != nil {
 			return nil, err
 		}
-		bnB, err := getF32(source, p+"conv.batch_norm.bias", EncHidden)
+		bnB, err := getF32(source, p+"conv.batch_norm.bias", m.encH)
 		if err != nil {
 			return nil, err
 		}
 		// Fold BatchNorm into the per-channel depthwise kernel once at load.
-		l.dwW = make([]float32, EncHidden*9)
-		l.dwB = make([]float32, EncHidden)
-		foldDepthwise(&l.dwW, &l.dwB, dwW, dwB, mu, varVar, gain, bnB)
-		if l.pw2W, err = getF32(source, p+"conv.pointwise_conv2.weight", EncHidden, EncHidden, 1); err != nil {
+		l.dwW = make([]float32, m.encH*9)
+		l.dwB = make([]float32, m.encH)
+		foldDepthwise(&l.dwW, &l.dwB, dwW, dwB, mu, varVar, gain, bnB, m.encH)
+		if l.pw2W, err = getF32(source, p+"conv.pointwise_conv2.weight", m.encH, m.encH, 1); err != nil {
 			return nil, err
 		}
-		if l.pw2B, err = getF32(source, p+"conv.pointwise_conv2.bias", EncHidden); err != nil {
+		if l.pw2B, err = getF32(source, p+"conv.pointwise_conv2.bias", m.encH); err != nil {
 			return nil, err
 		}
 		layers = append(layers, l)
@@ -438,10 +447,10 @@ func loadEncoderLayers(source weights.Source, n int) ([]encLayer, error) {
 //
 // with u = conv(x). Folding into the kernel (multiplied by s = gain/sqrt(...))
 // gives kernel' = s * kernel and bias' = s * (convBias[c] - mu[c]) + bnBias[c].
-func foldDepthwise(kernW, kernB *[]float32, dwW, dwB, mu, varVar, gain, bnB []float32) {
+func foldDepthwise(kernW, kernB *[]float32, dwW, dwB, mu, varVar, gain, bnB []float32, width int) {
 	k := *kernW
 	b := *kernB
-	for c := 0; c < EncHidden; c++ {
+	for c := 0; c < width; c++ {
 		s := gain[c] / float32(math.Sqrt(float64(varVar[c])+1e-5))
 		b[c] = s*(dwB[c]-mu[c]) + bnB[c]
 		for j := 0; j < 9; j++ {
@@ -515,35 +524,35 @@ func loadDecoderLayers(source weights.Source, n int) ([]decLayer, error) {
 	return layers, nil
 }
 
-func loadTimingWeights(source weights.Source, modelDir string) (*timingWeights, error) {
+func (m *Model) loadTimingWeights(source weights.Source, modelDir string) error {
 	tw := &timingWeights{}
 	var err error
-	if tw.ctcW, err = getF32(source, "aux_ctc.heads.8.net.1.weight", BlankID+1, EncHidden, 1); err != nil {
-		return nil, err
+	if tw.ctcW, err = getF32(source, "aux_ctc.heads.8.net.1.weight", BlankID+1, m.encH, 1); err != nil {
+		return err
 	}
 	if tw.ctcBias, err = getF32(source, "aux_ctc.heads.8.net.1.bias", BlankID+1); err != nil {
-		return nil, err
+		return err
 	}
 	const base = "aux_ctc.boundary_head."
-	encW, err := getF32(source, base+"enc_proj.weight", WordWidth, EncHidden)
+	encW, err := getF32(source, base+"enc_proj.weight", WordWidth, m.encH)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	encB, err := getF32(source, base+"enc_proj.bias", WordWidth)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	melW, err := getF32(source, base+"mel_proj.weight", WordWidth, MelBands, 5)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	melB, err := getF32(source, base+"mel_proj.bias", WordWidth)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	sub, err := getF32(source, base+"sub", 8, WordWidth)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	tw.encW = encW
 	tw.melW = melW
@@ -556,37 +565,38 @@ func loadTimingWeights(source weights.Source, modelDir string) (*timingWeights, 
 		p := fmt.Sprintf("%sblocks.%d.", base, i)
 		var blk timingBlock
 		if blk.normW, err = getF32(source, p+"norm.weight", WordWidth); err != nil {
-			return nil, err
+			return err
 		}
 		if blk.normB, err = getF32(source, p+"norm.bias", WordWidth); err != nil {
-			return nil, err
+			return err
 		}
 		if blk.convW, err = getF32(source, p+"conv.weight", WordWidth, WordWidth, 5); err != nil {
-			return nil, err
+			return err
 		}
 		if blk.convB, err = getF32(source, p+"conv.bias", WordWidth); err != nil {
-			return nil, err
+			return err
 		}
 		if blk.pwW, err = getF32(source, p+"pw.weight", WordWidth, WordWidth, 1); err != nil {
-			return nil, err
+			return err
 		}
 		if blk.pwB, err = getF32(source, p+"pw.bias", WordWidth); err != nil {
-			return nil, err
+			return err
 		}
 		tw.blocks[i] = blk
 	}
 	if tw.classW, err = getF32(source, base+"out.weight", 2, WordWidth, 1); err != nil {
-		return nil, err
+		return err
 	}
 	if tw.classB, err = getF32(source, base+"out.bias", 2); err != nil {
-		return nil, err
+		return err
 	}
 	bpe, err := loadAlignBPE(filepath.Join(modelDir, "alignment_tokenizer", "tokenizer.json"))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	tw.bpe = bpe
-	return tw, nil
+	m.timing = tw
+	return nil
 }
 
 // loadVocabulary reads model.vocab from tokenizer.json and maps every ▁ to a
