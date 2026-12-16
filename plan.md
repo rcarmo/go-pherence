@@ -501,6 +501,42 @@ decode 712 vs 550 (dotRowsx4Asm ~25 GB/s vs OpenBLAS ~39); encode 3081 vs
 2470 (gebp vs OpenBLAS SGEMM). Persistent pinned worker pool would remove
 per-call spawn overhead on top (backlog).
 
+### Kernel SIMD audit (2026-12-16, user: "make sure all the kernels are SIMD and properly optimized")
+
+Inventory: 15 arm64 asm kernel files in `backends/simd/runtime` + the fft
+package (fft/conv1d asm). Coverage is broad; the audit found these gaps:
+
+1. **Attention softmax was scalar `math.Exp(float64)`** in
+   `GQAAttentionScaleTo` (the phi-4/llama path — softcap≤0 delegates there),
+   `attention_parallel` (both paths), and the gemma2/4 softcap path in
+   `model/attention.go`. Switched all three to `SoftmaxSIMDInPlace`
+   (ExpF32To NEON asm; identical edge-case semantics; NOT bit-identical —
+   194/200 random rows differ in last ulp vs the float64 path). Verified:
+   Cohere parity 8/8 (Cohere uses its own already-SIMD attention),
+   **phi-4 golden PASS unchanged** (argmax absorbs the f32-exp perturbation —
+   same empirical robustness as accumulation-order changes), gemma4_pli
+   golden failure signature unchanged (pre-existing, do not chase).
+   MoE router softmax left scalar (negligible cost; expert-selection
+   sensitivity not worth the perturbation).
+2. **Cohere mel `fftReal` recomputed `math.Cos/Sin` per butterfly** — ~4.6M
+   transcendental calls per 10 s audio; logMel measured 74–90 ms (~2.4% of
+   encode). Replaced with per-stage twiddle tables built once
+   (`initMelTwiddles`, 511 pairs) — values bit-identical (same float64
+   expression, hoisted). Inline fallback for n>512 (never hit). Parity 8/8
+   confirms end-to-end bit-identity.
+3. **`conv2d` (SUBSAMPLE frontend) is scalar** — ~0.25 s wall per 10 s encode
+   (~6%). Next: NEON kernel in `backends/simd/runtime` (arch rule: no asm in
+   model pkgs) — branch-free interior rectangle via asm, boundary taps via
+   the existing scalar loop, VMUL+VADD (no FMA contraction) to match scalar
+   rounding bit-exactly, kern transposed [9][256] per call for contiguous
+   channel access.
+4. **LayerNorm has no arm64 path** (`layernorm_other.go` = scalar on arm64;
+   only amd64 has one). Callers: nemotrondiarization only — not in the
+   Cohere/phi-4/who hot paths. Documented, not fixed: vector-sum reordering
+   changes rounding for those models with no oracle to verify against.
+5. **Mel dither/pre-emphasis stay scalar** — reference bit-exactness
+   (Box-Muller with math.Log/Sqrt/Cos/Sin f64) and small cost (~16 ms/10 s).
+
 ## Status: parity complete + ~3× CPU optimization (NEON/ASIMD, arm64)
 
 The port matches the C reference (antirez/cohere-asr.c @ 41d2e04) **exactly** on

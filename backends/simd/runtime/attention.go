@@ -100,7 +100,7 @@ func gqaAttentionScaleIntoSIMD(out, scores, q, kCache, vCache []float32, seqLen,
 			kHead := kCache[t*kvDim+kvHead*headDim : t*kvDim+(kvHead+1)*headDim]
 			scores[t] = Sdot(qHead, kHead) * scale
 		}
-		if !SoftmaxInPlace(scores) {
+		if !SoftmaxSIMDInPlace(scores) {
 			return false
 		}
 		outHead := out[head*headDim : (head+1)*headDim]

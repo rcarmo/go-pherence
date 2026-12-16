@@ -106,7 +106,7 @@ func gqaAttentionScaleSoftcapInto(out, scores, q, kCache, vCache []float32, seqL
 			score := simd.Sdot(qRow, kCache[kOff:kOff+headDim]) * scale
 			scores[token] = float32(math.Tanh(float64(score*invCap))) * softcap
 		}
-		if !simd.SoftmaxInPlace(scores[:seqLen]) {
+		if !simd.SoftmaxSIMDInPlace(scores[:seqLen]) {
 			return false
 		}
 		outRow := out[head*headDim : (head+1)*headDim]

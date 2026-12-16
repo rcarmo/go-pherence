@@ -190,8 +190,37 @@ func logMel(samples []float32) []float32 {
 
 // fftReal is a forward real FFT on bit-reversal-agnostic scratch: it performs
 // the bit-reverse permutation itself and then a radix-2 DIT pass.
+// Precomputed per-stage twiddle factors for the fixed 512-point mel FFT.
+// Values are bit-identical to the per-butterfly math.Cos/Sin evaluation this
+// replaces (same float64 expression, hoisted out of the frame loop), which
+// cuts ~4.6M transcendental calls per 10 s of audio to 511, once.
+var (
+	melFFTOnce   sync.Once
+	melTwiddleRe [9][]float64 // stage index = log2(size)-1, size 2..512
+	melTwiddleIm [9][]float64
+)
+
+func initMelTwiddles() {
+	stage := 0
+	for size := 2; size <= melFFTSize; size <<= 1 {
+		half := size >> 1
+		re := make([]float64, half)
+		im := make([]float64, half)
+		step := -2 * math.Pi / float64(size)
+		for j := 0; j < half; j++ {
+			ang := step * float64(j)
+			re[j] = math.Cos(ang)
+			im[j] = math.Sin(ang)
+		}
+		melTwiddleRe[stage] = re
+		melTwiddleIm[stage] = im
+		stage++
+	}
+}
+
 func fftReal(re, im []float64) {
 	n := len(re)
+	melFFTOnce.Do(initMelTwiddles)
 	j := 0
 	for i := 1; i < n; i++ {
 		bit := n >> 1
@@ -205,14 +234,28 @@ func fftReal(re, im []float64) {
 			im[i], im[j] = im[j], im[i]
 		}
 	}
+	stage := 0
 	for size := 2; size <= n; size <<= 1 {
 		half := size >> 1
-		step := -2 * math.Pi / float64(size)
-		for i := 0; i < n; i += size {
+		var wRe, wIm []float64
+		if size <= melFFTSize {
+			wRe, wIm = melTwiddleRe[stage], melTwiddleIm[stage]
+		} else {
+			// Beyond the precomputed table (never hit by the mel frontend):
+			// compute twiddles inline, bit-identically.
+			wRe = make([]float64, half)
+			wIm = make([]float64, half)
+			step := -2 * math.Pi / float64(size)
 			for j := 0; j < half; j++ {
 				ang := step * float64(j)
-				wr := math.Cos(ang)
-				wi := math.Sin(ang)
+				wRe[j] = math.Cos(ang)
+				wIm[j] = math.Sin(ang)
+			}
+		}
+		for i := 0; i < n; i += size {
+			for j := 0; j < half; j++ {
+				wr := wRe[j]
+				wi := wIm[j]
 				a := re[i+j]
 				b := im[i+j]
 				c := re[i+j+half]*wr - im[i+j+half]*wi
@@ -223,5 +266,6 @@ func fftReal(re, im []float64) {
 				im[i+j+half] = b - d
 			}
 		}
+		stage++
 	}
 }
