@@ -1,19 +1,36 @@
 # go-pherence — Cohere Transcribe 2.0 (ASR v2, 2B) native Go port
 
-## CURRENT: parity verified; idle A/B done — 1.64× wall on atp-35s; GEMM worker cap fixed at 8
+## CURRENT: parity verified (Go == C byte-exact); active work = closing the C-vs-Go perf gap — decode wants ≤5 OS threads (2026-12-17)
 
-Go's transcripts were garbage on the fixtures AND real audio while the C
-reference degraded only to a fragment. **Root cause: corrupt model weights
-(bit-rot) — a data bug, not a code bug.** Fixed by a clean pinned re-download
-(SHA-256 == `fa297096…1319e30`). **Verified end-to-end:** the 10 s fixture
-reproduces the reference transcript exactly; atp-c2 transcribes coherently;
-**long30 now matches C exactly** (Go == C, both emit the fixture sentence 3× —
-long30.wav is byte-identical to the fixture ×3, proven at the PCM level). A
-SIGBUS in the arm64 blocked GEMM (`sgemmNTTileFMA`) was observed once on long30
-but has **not reproduced across 7 subsequent runs** (all byte-identical, exit 0)
-— treated as transient (likely memory pressure during the 4 GB re-download, or
-a stale binary); watch for recurrence, do not assume fixed. Remaining work is
-cleanup only: revert debug instrumentation, gofmt/vet/test, commit (item 9).
+**Parity is done and stable.** Go reproduces the C reference byte-exactly on
+all fixtures; the earlier garbage-transcript saga was **corrupt model weights
+(bit-rot)** — a data bug, fixed by a full pinned re-download (SHA-256 ==
+`fa297096…1319e30`); `TestDecoderSequences` is 35/35 oracle-identical. The
+SIGBUS watch item is CLOSED (environmental: zram swap-in failure under host
+memory pressure — see "SIGBUS watch item CLOSED" below).
+
+**Active work: the C-vs-Go performance gap** (C = `/home/me/scratch/cohere-asr.c/
+cohere_asr`, antirez's C, OpenBLAS+OpenMP, 8 threads on the 8 big cores). Clean
+idle alternating A/B on atp-35s, both pinned to the 8 perf cores, 169 tokens:
+
+| phase | C | Go (gp=8) | gap |
+|---|---|---|---|
+| encoder | 8.0 s | 10.9 s | 1.36× |
+| decoder | 2.7 s | 5.2 s | **1.93×** |
+| wall | 10.7 s | 16.1 s | 1.50× |
+
+**Headline finding (Item 4 below): Go decode is ~1.6× faster on ≤5 OS threads
+than on 8** — gp=4 decodes atp-35s in **3.24 s** vs **5.2 s** at gp=8 (sharp
+threshold: gp4 3.24 / gp5 3.75 / gp6 5.02 / gp8 5.28 s). It is a **thread-count
+effect, not core-count** (gp=4 on 4 cores = 3.26 s ≈ gp=4 on 8 cores = 3.24 s),
+and it is **neither the GEMV worker count** (capping the decode GEMV path at 4
+workers leaves decode at 5.2 s) **nor GC** (GOGC=off changes nothing). Encode is
+the opposite — it wants all 8 (gp=4 encode = 16.3 s). Decode and encode have
+*opposite* optimal thread counts under one process-wide GOMAXPROCS; mechanism
+not yet identified. **Direction:** runtime-switch GOMAXPROCS (8 for
+load+encode, 4 for the decode loop) and/or a persistent pinned decode worker
+pool; then the encoder (gebp vs OpenBLAS SGEMM) is the dominant remaining gap.
+Do NOT re-attempt the reverted GEMV worker caps — they capture none of this.
 
 **Important triage fact:** `TestEncoderParity` vs the **HF torch oracle** is a
 KNOWN pre-existing failure (see "Remaining" below — HF tap dumps diverge
@@ -535,6 +552,62 @@ dead end (kernel is FMA-issue/LD1R-latency bound; reblock is a memory
 optimization; MR=6 already failed); item 3 (BF16) inline-widen baseline MIXED
 (above), BFDOT variant pending a parity-risk investment decision.
 
+### Item 4 — decode threading: the 1.6× lever is OS-thread count, not GEMV workers (2026-12-17)
+
+After items 1–3 (wider F32 GEMV: NEGATIVE; gebp reblock: dead end; BF16
+inline-widen: MIXED), the user pushed back on "the gap isn't closable" and the C
+reference was timed head-to-head. Clean idle alternating A/B (both pinned to the
+8 perf cores, atp-35s, 169 tokens): C enc 8.02 s / dec 2.75 s; Go gp=8 enc
+10.86 s / dec 5.20 s. C's decoder (16.3 ms/tok ≈ 37 GB/s at ~600 MB F32/token)
+is at the DRAM roofline; Go gp=8 (30.8 ms/tok ≈ 19.5 GB/s) leaves ~half the
+bandwidth unused.
+
+**The decode sweep (the key data).** Lowering GOMAXPROCS speeds up decode and
+slows encode — opposite directions:
+
+| GOMAXPROCS | taskset | encode | decode |
+|---|---|---|---|
+| 4 | 4 cores | 17.87 s | **3.26 s** |
+| 4 | 8 cores | 16.31 s | **3.24 s** |
+| 5 | 8 cores | 15.21 s | **3.75 s** |
+| 6 | 8 cores | 13.28 s | 5.02 s |
+| 8 | 8 cores | 10.86 s | 5.28 s |
+
+Three conclusions:
+1. **Thread count, not core count.** gp=4 on 4 cores (3.26 s) ≈ gp=4 on 8 cores
+   (3.24 s). The lever is the number of OS threads, not how many cores they span.
+2. **Sharp threshold between gp5 and gp6** (3.75 → 5.02 s). Decode wants ≤5
+   threads; ≥6 collapses to ~half the bandwidth.
+3. **Not the GEMV worker count, not GC.** Capping `gemmRowsParallelDots`
+   (batch=1 — the decode GEMV path: decoder.go routes every projection + the
+   16384×1024 LM head through `gemmRows`→`GemmRowsParallel`) at 4 workers while
+   GOMAXPROCS=8 leaves decode at 5.2–5.4 s (no gain; the two GEMV caps tried
+   here were reverted). `GOGC=off` at gp=8 also changes nothing (5.34 s). So the
+   effect is global-threading and the mechanism is **not yet identified**
+   (candidates: Go scheduler spin/steal on the surplus P's, background-thread
+   DRAM contention, or MLP/DRAM-controller saturation at ≥6 threads).
+
+Path correction worth keeping: the decode GEMV path is `gemmRowsParallelDots`
+(via `gemmRows`), **not** `GemvRowsParallel`/`gemvParallel` — the latter is only
+used by `llama.go` and Cohere's decoder-unused `linearForward`. Caps placed in
+`GemvRowsParallel` are dead for Cohere decode.
+
+**Direction.** Decode and encode want opposite thread counts (decode ≤5, encode
+8) under one process-wide GOMAXPROCS. Candidate fixes, in order:
+- **Runtime GOMAXPROCS switch**: `runtime.GOMAXPROCS(4)` around the decode loop,
+  `(8)` around load+encode. Directly targets the finding; must verify a runtime
+  switch reproduces the start-up gp=4 decode speed and that switching at the
+  encode/decode boundary is safe.
+- **Persistent pinned decode worker pool** (≤5 workers pinned to big cores) so
+  decode stops spawning goroutines across the full GOMAXPROCS. (Backlog item.)
+- **Mechanism first**: `perf stat` memory bandwidth / cache-miss at gp=4 vs
+  gp=8 to confirm DRAM contention vs scheduler spin before committing.
+
+**End-to-end outlook:** even with decode fully fixed (3.2 s), Go wall ≈ 10.9
+(enc) + 3.2 (dec) = 14.1 s vs C's 10.7 s — the **encoder** (gebp microkernel vs
+OpenBLAS SGEMM, 10.9 vs 8.0 s) becomes the dominant remaining gap. Decode
+threading is the cheap win; the encoder kernel is the bigger investment.
+
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
 The gp=12 decode collapse (1594 ms vs 652 ms at gp=8) is a big.LITTLE
@@ -895,15 +968,17 @@ C oracle. So "byte-exact" below means **vs the C reference**.
   (load <1) still ran en_us in 8.5 s vs cap-8's 3.8 s — the cliff is intrinsic
   to >8 workers (barrier × oversubscription), not load-dependent; cap-8 is
   confirmed. Whether it moves with t is untested.
-  Decode-side worker cap still open (last check confounded by a llama wake).
+  Decode-side worker cap: **resolved by Item 4** — decode wants ≤5 OS threads;
+  it is a thread-count effect, not the GEMV worker count (see Item 4).
 - Decode is **DRAM-bandwidth-bound**: ~600 MB of decoder weights stream
   per token (~100 GB per 169-token pass); the re-profile's `dotRowsx4Asm`
   67% is memory-stall time, not compute — kernel tuning there is
-  pointless. Under load, GOMAXPROCS=4 decode ran ~1.5 s faster than 12
-  (less spawn churn for the same bandwidth); the idle-machine decode
-  worker-cap question stays open. Scheduler overhead is now ~8.5%
-  (futex/findRunnable/mcall) — a persistent worker pool would address it
-  if it ever matters.
+  pointless. **Item 4 resolved the worker-cap question: decode runs ~1.6×
+  faster on ≤5 OS threads (gp=4 → 3.2 s) than on 8 (gp=8 → 5.2 s), a
+  thread-count effect that is neither the GEMV worker count nor GC, while
+  encode wants all 8.** Scheduler overhead is ~8.5% (futex/findRunnable/
+  mcall) — a persistent pinned decode worker pool is one candidate fix
+  (Item 4 direction).
 - **GLU exp stage is fallback-bound by design**: in-situ 19.9 ns/exp
   matches a bench at gate sigma≈30, where ~29% of values exceed the
   kernel's |x|≤32 precision gate and take the scalar f64 `expF32Scalar`
