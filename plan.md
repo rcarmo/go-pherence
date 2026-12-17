@@ -458,6 +458,43 @@ only **~25 GB/s** attributable to the kernel, ~13 GB/s end-to-end.
 
 Attack order: decode GEMV kernel → encode gebp → load → attention/sync → BF16.
 
+### Item 1 — dedicated 8-row arm64 F32 GEMV: built, bit-exact, NEGATIVE (2026-12-17)
+
+Strategy A's "dedicated 8-row arm64 F32 GEMV kernel targeting 39 GB/s" was
+built (`dotrowsx8_arm64.s` — a true single-kernel 8-row NEON GEMV mirroring
+`dotRowsx4Asm`'s per-row op order, 9 load streams in flight vs 5) and is
+**bit-exact** (`TestDotRowsx8MatchesTwoDotRowsx4`, parity 8/8,
+`TestDecoderSequences` all pass). **Verdict: no faster than the existing path —
+reverted.**
+
+- **A/B (alternating rounds, identical contention, atp-35s decode):** 8-row
+  medians 5484/5518/5300/5438 ms vs 4-row 5226/5222/5371/5406 ms — 4-row wins
+  3 of 4 rounds by 32–296 ms. The extra load streams buy nothing.
+- **Why (the key fact):** decode is **73% GEMV** (`dotRowsx8Asm` flat, profile)
+  but it is **DRAM-bandwidth/page bound, not MLP bound**. The 4-row kernel
+  already saturates the achievable bandwidth; 8 concurrent 4 KB row-streams
+  thrash DRAM pages instead of helping. "39 GB/s via a wider kernel" is not
+  attainable this way.
+- **Kernel bug re-found + fixed (same class as the documented BF16 bug above):**
+  the first 8-row reduce accumulated into F0–F7 = the *live* V0–V7 being hsummed;
+  a scalar FP write to `Fn` zeroes `Vn[127:32]`, destroying lanes 1–3 before
+  they were read (cols ≥ 4 returned garbage; cols 1–3 passed via the scalar
+  FMADDS path). Fix: extract all four lanes to GPRs (R12–R15) *before* any F{r}
+  write — probe-verified (F0=300). The extract-first variant of the F13/F14 cure.
+- **Reverted** (no benefit + 294-line asm complexity + slight regression risk),
+  per the b6f021a6 "no gain → revert" precedent. The pre-existing `dotRowsx8`
+  Go fallback (2× `dotRowsx4` → 2× `dotRowsx4Asm`) is restored on arm64.
+
+**Hardware discovery that reframes the campaign:** this SoC exposes **`bf16`
+(FEAT_BF16 → BFDOT/BFMMLA)**, plus `asimddp`, `i8mm`, `asimdhp`, `svebf16`
+(/proc/cpuinfo). Strategy B — BF16 weights + native BFDOT/BFMMLA, "the
+faster-than-C lever" — is **hardware-feasible**. Native BFDOT removes the
+inline-widening instruction tax (~0.83 vs ~0.50 inst/weight) that killed
+55849889, so that gate ("make F32 GEMV instruction-competitive first") is
+addressed by the kernel itself rather than by a wider F32 path (which item 1
+just showed is a dead end). **The decode lever is halving the bytes (BF16),
+not more F32 load streams.**
+
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
 The gp=12 decode collapse (1594 ms vs 652 ms at gp=8) is a big.LITTLE
