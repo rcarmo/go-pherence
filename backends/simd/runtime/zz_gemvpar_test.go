@@ -2,6 +2,7 @@ package simd
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"testing"
@@ -45,9 +46,33 @@ func TestZZGemvParDecodeShapes(t *testing.T) {
 				GemvRowsParallel(out, x, ws[i%copies], rows, cols)
 			}
 			el := time.Since(t0)
+			f32PerCall := el / time.Duration(n)
 			gbs := float64(perCall) * float64(n) / el.Seconds() / 1e9
-			fmt.Printf("gp=%2d rows=%5d cols=%5d: %7.2f GB/s  (%v/call)\n",
-				gp, rows, cols, gbs, el/time.Duration(n))
+
+			// BF16 weights (same values truncated to BF16) through the parity-safe
+			// inline-widen parallel path; the call deinterleaves x internally, so
+			// this captures the real per-call overhead too.
+			wbf := make([][]uint16, copies)
+			for c := range wbf {
+				wbf[c] = make([]uint16, rows*cols)
+				for i := range ws[c] {
+					wbf[c][i] = uint16(math.Float32bits(ws[c][i]) >> 16)
+				}
+			}
+			for i := 0; i < 16; i++ {
+				GemvRowsBF16Parallel(out, x, wbf[i%copies], rows, cols)
+			}
+			t1 := time.Now()
+			for i := 0; i < n; i++ {
+				GemvRowsBF16Parallel(out, x, wbf[i%copies], rows, cols)
+			}
+			elB := time.Since(t1)
+			bf16PerCall := elB / time.Duration(n)
+			perCallB := int64(rows*cols*2 + cols*4 + rows*4)
+			gbsB := float64(perCallB) * float64(n) / elB.Seconds() / 1e9
+
+			fmt.Printf("gp=%2d rows=%5d cols=%5d: F32 %6.2f GB/s (%9s) | BF16 %6.2f GB/s (%9s) | BF16/F32 %.2fx\n",
+				gp, rows, cols, gbs, f32PerCall.Round(time.Microsecond), gbsB, bf16PerCall.Round(time.Microsecond), float64(bf16PerCall)/float64(f32PerCall))
 		}
 		runtime.GOMAXPROCS(old)
 	}

@@ -495,6 +495,46 @@ addressed by the kernel itself rather than by a wider F32 path (which item 1
 just showed is a dead end). **The decode lever is halving the bytes (BF16),
 not more F32 load streams.**
 
+### Item 3 (BF16) assessment — inline-widen path re-measured on decode shapes: MIXED (2026-12-17)
+
+Before committing to native BFDOT, re-ran the DRAM-resident decode-shape GEMV
+benchmark (rotating 8-copy weights, `ZZ_GEMV_PAR=1`) comparing the F32 path
+against the **parity-safe inline-widen BF16 path** (`GemvRowsBF16Parallel` →
+`bf16GemvRows8xAsm`: BF16 weights widened inline to F32, F32 activations — the
+checkpoint *is* BF16 so the widening is lossless and only the accumulation
+order changes, the established parity-safe class). gp=8 (pinned big cores),
+BF16/F32 wall-time ratio per call:
+
+| role | rows×cols | BF16/F32 |
+|---|---|---|
+| K/V | 512×1024 | 1.43× (slower) |
+| Q/O | 1024×1024 | 1.08× (slower) |
+| down | 1024×3072 | 0.87× |
+| gate/up | 3072×1024 | **0.66×** |
+| LM head | 16384×1024 | **0.58×** |
+
+(The pattern holds at gp=4 and gp=12; gp=1 BF16 is 2–4× slower because the
+serial fallback uses the 4-row widen path. Absolute GB/s is contention-noisy —
+the *direction* is the signal.)
+
+**Finding: BF16 (inline-widen) helps large-row GEMVs, hurts small-row ones.**
+The half-byte bandwidth win is eaten on small shapes by the ~0.83-inst/weight
+widening tax + per-call deinterleave/alloc. This re-confirms 55849889 at the
+kernel level and explains its end-to-end failure.
+
+**Implication:** Cohere decode is dominated by the large-row FFN (3072) + LM
+head (16384) GEMVs, where BF16 wins 0.58–0.66×. A **hybrid** (BF16 inline-widen
+for rows ≥ ~2048, F32 for the small attention GEMVs) would be **parity-safe**
+(F32 activations) and capture the large-shape wins without the small-shape
+losses. Native BFDOT (the original item-3 plan) removes the widening tax but
+requires **BF16 activations**, risking Cohere's byte-exact-vs-C oracle (C
+computes F32) — settleable only by end-to-end integration + the 8-check suite.
+
+**Campaign status:** item 1 (wider F32 GEMV) NEGATIVE; item 2 (gebp reblock) a
+dead end (kernel is FMA-issue/LD1R-latency bound; reblock is a memory
+optimization; MR=6 already failed); item 3 (BF16) inline-widen baseline MIXED
+(above), BFDOT variant pending a parity-risk investment decision.
+
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
 The gp=12 decode collapse (1594 ms vs 652 ms at gp=8) is a big.LITTLE
