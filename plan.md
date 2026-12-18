@@ -855,6 +855,12 @@ attention saving); exact mechanism not fully resolved but consistent across
 loads. The persistent-worker-pool idea is now optional — the attention fix alone
 gets BF16 decode clearly under C.
 
+**Follow-up (same day): BF16 decode is now the CLI default** in both
+`cohere-transcribe` and `diarize-transcribe` (`-bf16-decode=false` selects the
+exact F32 path). The model package keeps F32 as its default so the golden/parity
+tests stay on the exact path; only the inference CLIs opt into BF16. Parity 8/8
+with the default on; atp-35s default decode 2.13 s vs C 2.70 s.
+
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
 The gp=12 decode collapse (1594 ms vs 652 ms at gp=8) is a big.LITTLE
