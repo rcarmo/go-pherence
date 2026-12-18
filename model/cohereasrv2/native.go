@@ -3,6 +3,7 @@ package cohereasrv2
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"time"
 )
 
@@ -48,6 +49,15 @@ func (sw *segmentWriter) begin(space bool) {
 func (sw *segmentWriter) len() int { return sw.pw.Len() }
 
 func (sw *segmentWriter) text() string { return sw.pw.String() }
+
+// decodeGOMAXPROCS is the OS-thread count the autoregressive decode loop runs
+// at. Decode streams ~600 MB of F32 weights per token and is DRAM-bandwidth
+// bound; measured on the 8-big-core target, decode is ~1.6x faster at 4
+// threads (3.24 s) than at 8 (5.2 s) on atp-35s — a sharp threshold (gp5 3.75
+// / gp6 5.02 s), a thread-count effect that is neither the GEMV worker count
+// nor GC (plan.md Item 4). Encode wants all cores, so this drop applies only
+// to the decode loop and is restored afterward.
+const decodeGOMAXPROCS = 4
 
 // Transcribe runs the full pipeline over 16 kHz mono PCM: chunking with
 // quiet-boundary cuts, encoder pass, greedy decoding and optional word
@@ -114,6 +124,12 @@ func (m *Model) Transcribe(pcm []float32, opts *Options) (string, Stats, error) 
 			st.EncodeMS += float64(time.Since(encodeBegin).Microseconds()) / 1000
 			decodeBegin := time.Now()
 			d := newDecoderState(len(m.dec))
+			// Decode is DRAM-bandwidth bound and runs ~1.6x faster on few
+			// OS threads (decodeGOMAXPROCS); encode above wants all cores.
+			// Drop GOMAXPROCS for the decode loop only, then restore (never
+			// raise above the caller's current setting).
+			savedGP := runtime.GOMAXPROCS(0)
+			runtime.GOMAXPROCS(min(decodeGOMAXPROCS, savedGP))
 			_, err = m.generate(d, session, prompt, func(id int) {
 				out.pw.Piece(id, m.Vocab)
 				end := out.len() - segStart
@@ -124,6 +140,7 @@ func (m *Model) Transcribe(pcm []float32, opts *Options) (string, Stats, error) 
 				}
 				st.Tokens++
 			})
+			runtime.GOMAXPROCS(savedGP)
 			if err != nil {
 				return "", st, err
 			}

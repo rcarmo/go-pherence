@@ -26,11 +26,18 @@ effect, not core-count** (gp=4 on 4 cores = 3.26 s ≈ gp=4 on 8 cores = 3.24 s)
 and it is **neither the GEMV worker count** (capping the decode GEMV path at 4
 workers leaves decode at 5.2 s) **nor GC** (GOGC=off changes nothing). Encode is
 the opposite — it wants all 8 (gp=4 encode = 16.3 s). Decode and encode have
-*opposite* optimal thread counts under one process-wide GOMAXPROCS; mechanism
-not yet identified. **Direction:** runtime-switch GOMAXPROCS (8 for
-load+encode, 4 for the decode loop) and/or a persistent pinned decode worker
-pool; then the encoder (gebp vs OpenBLAS SGEMM) is the dominant remaining gap.
-Do NOT re-attempt the reverted GEMV worker caps — they capture none of this.
+*opposite* optimal thread counts under one process-wide GOMAXPROCS; the exact
+mechanism is still unidentified, but the fix is landed and verified.
+
+**Fix landed + verified (2026-12-18):** `Transcribe` (native.go) drops
+`runtime.GOMAXPROCS` to `decodeGOMAXPROCS = 4` around the decode (`generate`)
+call and restores the caller's value afterward (never raising); encode keeps the
+full count. A runtime switch reproduces the start-up gp=4 speed: atp-35s
+**decode 5.2 s → 3.27 s** (enc unchanged 10.8 s); **parity 8/8 +
+`TestDecoderSequences` 35/35** (worker count only — per-row accumulation order
+untouched, bit-safe). Decode gap vs C is now **1.21×** (3.27 vs 2.7 s); the
+**encoder** (gebp vs OpenBLAS SGEMM, 10.8 vs 8.0 s) is the dominant remaining
+gap. Do NOT re-attempt the reverted GEMV worker caps — they capture none of this.
 
 **Important triage fact:** `TestEncoderParity` vs the **HF torch oracle** is a
 KNOWN pre-existing failure (see "Remaining" below — HF tap dumps diverge
@@ -592,21 +599,29 @@ Path correction worth keeping: the decode GEMV path is `gemmRowsParallelDots`
 used by `llama.go` and Cohere's decoder-unused `linearForward`. Caps placed in
 `GemvRowsParallel` are dead for Cohere decode.
 
-**Direction.** Decode and encode want opposite thread counts (decode ≤5, encode
-8) under one process-wide GOMAXPROCS. Candidate fixes, in order:
-- **Runtime GOMAXPROCS switch**: `runtime.GOMAXPROCS(4)` around the decode loop,
-  `(8)` around load+encode. Directly targets the finding; must verify a runtime
-  switch reproduces the start-up gp=4 decode speed and that switching at the
-  encode/decode boundary is safe.
-- **Persistent pinned decode worker pool** (≤5 workers pinned to big cores) so
-  decode stops spawning goroutines across the full GOMAXPROCS. (Backlog item.)
-- **Mechanism first**: `perf stat` memory bandwidth / cache-miss at gp=4 vs
-  gp=8 to confirm DRAM contention vs scheduler spin before committing.
+**Fix landed + verified (2026-12-18).** `Transcribe` (native.go) now drops
+`runtime.GOMAXPROCS` to `decodeGOMAXPROCS = 4` around the `generate` (decode)
+call and restores the caller's value afterward (never raising); encode runs at
+the full count. **A runtime switch does reproduce the start-up gp=4 decode
+speed** — atp-35s decode **5.2 s → 3.27 s** with encode unchanged (10.8 s), so
+the effect is purely the decode loop's OS-thread count. **Parity is intact:
+8/8 parity checks pass and `TestDecoderSequences` is 35/35** — GOMAXPROCS only
+changes the worker count, and per-row accumulation order is untouched (each
+worker still owns disjoint output rows), so it is bit-safe. Decode gap vs C is
+now **1.21×** (3.27 vs 2.7 s).
 
-**End-to-end outlook:** even with decode fully fixed (3.2 s), Go wall ≈ 10.9
-(enc) + 3.2 (dec) = 14.1 s vs C's 10.7 s — the **encoder** (gebp microkernel vs
-OpenBLAS SGEMM, 10.9 vs 8.0 s) becomes the dominant remaining gap. Decode
-threading is the cheap win; the encoder kernel is the bigger investment.
+Remaining ideas if more is wanted:
+- **Persistent pinned decode pool** (≤5 workers pinned to big cores) — avoids
+  per-segment GOMAXPROCS churn on multi-segment audio (>35 s), where the switch
+  runs once per segment.
+- **Mechanism**: `perf stat` memory bandwidth / cache-miss at gp=4 vs gp=8 to
+  confirm whether it is DRAM contention or scheduler spin (the fix works
+  regardless, but the root cause is still unidentified).
+
+**End-to-end state after the fix:** Go wall ≈ 10.8 (enc) + 3.27 (dec) = 14.1 s
+vs C's 10.7 s. The **encoder** (gebp microkernel vs OpenBLAS SGEMM, 10.8 vs
+8.0 s = 1.35×) is now the dominant remaining gap; the encoder kernel is the
+bigger investment.
 
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
