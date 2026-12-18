@@ -588,8 +588,51 @@ func (ex *executor) opSlice(n *nodeSpec) error {
 	total := prodDims(newShape)
 	inStrides := stridesOf(v.shape)
 	outStrides := stridesOf(newShape)
-	// Precompute the input offset for each output flat index.
+	// Innermost-axis step: when it is 1, every output run of
+	// len(specs[rank-1].idxs) elements maps to a contiguous input range, so the
+	// copy degenerates to a memcpy per run instead of a per-element gather
+	// (decompose + rank-loop + indirection per element). Bit-identical: the same
+	// values are copied, just block-wise.
+	innerStep := 1
+	for k, ax := range axes {
+		if ax == rank-1 {
+			innerStep = steps[k]
+			break
+		}
+	}
 	copySlice := func(dst, src []float32) {
+		if innerStep == 1 {
+			run := len(specs[rank-1].idxs)
+			inStart := specs[rank-1].idxs[0]
+			if rank == 1 {
+				copy(dst[:run], src[inStart:inStart+run])
+				return
+			}
+			coord := make([]int, rank-1)
+			for {
+				outFlatBase, inBase := 0, inStart
+				for i := 0; i < rank-1; i++ {
+					outFlatBase += coord[i] * outStrides[i]
+					inBase += specs[i].idxs[coord[i]] * inStrides[i]
+				}
+				copy(dst[outFlatBase:outFlatBase+run], src[inBase:inBase+run])
+				wrapped := false
+				for i := rank - 2; i >= 0; i-- {
+					coord[i]++
+					if coord[i] < newShape[i] {
+						break
+					}
+					coord[i] = 0
+					if i == 0 {
+						wrapped = true
+					}
+				}
+				if wrapped {
+					break
+				}
+			}
+			return
+		}
 		coord := make([]int, rank)
 		for flat := 0; flat < total; flat++ {
 			decompose(flat, newShape, outStrides, coord)

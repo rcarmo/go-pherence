@@ -8,6 +8,45 @@ import (
 	simd "github.com/rcarmo/go-pherence/backends/simd/runtime"
 )
 
+// simdBroadcastTiled computes out = op(full, payload), or op(payload, full) when
+// fullIsFirst is false, where payload (length p) tiles the output reps times and
+// the full operand has length p*reps. kind: 0=Add, 1=Sub, 2=Mul. Add and Mul are
+// commutative so operand order is irrelevant; Sub honours fullIsFirst. Returns
+// false for kinds without a SIMD kernel so the caller can fall back. Bit-identical
+// to the scalar broadcast loop: these are elementwise ops with no cross-element
+// reduction, so SIMD width never changes the result.
+func simdBroadcastTiled(out, full, payload []float32, p, reps, kind int, fullIsFirst bool) bool {
+	if p <= 0 || reps <= 0 || len(out) != p*reps || len(full) != p*reps || len(payload) < p {
+		return false
+	}
+	pay := payload[:p]
+	for m := 0; m < reps; m++ {
+		o := out[m*p : (m+1)*p]
+		f := full[m*p : (m+1)*p]
+		switch kind {
+		case 0: // Add
+			if !simd.VecAddTo(o, f, pay) {
+				return false
+			}
+		case 2: // Mul
+			if !simd.VecMulTo(o, f, pay) {
+				return false
+			}
+		case 1: // Sub (order matters)
+			if fullIsFirst {
+				if !simd.VecScaleAddTo(o, f, pay, -1) {
+					return false
+				}
+			} else if !simd.VecScaleAddTo(o, pay, f, -1) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // opBinary implements Add/Sub/Mul/Div (kind 0..3) with a SIMD fast path when
 // both operands are float32 of identical shape, and a broadcasting scalar path
 // otherwise.
@@ -44,6 +83,34 @@ func (ex *executor) opBinary(n *nodeSpec, kind int) error {
 		}
 		ex.set(n, f32Value(a.shape, out))
 		return nil
+	}
+	// Broadcast-tiling SIMD path: one operand's contiguous payload tiles the
+	// broadcast result (e.g. a bias [256] over [1,600,256]). Apply the SIMD kernel
+	// per payload chunk instead of materializing the broadcast and running a scalar
+	// loop over the full tensor. Bit-identical to the scalar path (elementwise, no
+	// reduction), and it skips the broadcast materialization's extra memory traffic.
+	if a.kind == 0 && b.kind == 0 && len(a.f32) > 0 && len(b.f32) > 0 && kind <= 2 {
+		if shape, err := broadcastPair(a.shape, b.shape); err == nil {
+			cnt := prodDims(shape)
+			switch {
+			case equalDims(a.shape, shape) && len(a.f32) == cnt:
+				if reps, ok := tileRepeats(b.shape, shape, cnt, len(b.f32)); ok {
+					out := make([]float32, cnt)
+					if simdBroadcastTiled(out, a.f32, b.f32, len(b.f32), reps, kind, true) {
+						ex.set(n, f32Value(shape, out))
+						return nil
+					}
+				}
+			case equalDims(b.shape, shape) && len(b.f32) == cnt:
+				if reps, ok := tileRepeats(a.shape, shape, cnt, len(a.f32)); ok {
+					out := make([]float32, cnt)
+					if simdBroadcastTiled(out, b.f32, a.f32, len(a.f32), reps, kind, false) {
+						ex.set(n, f32Value(shape, out))
+						return nil
+					}
+				}
+			}
+		}
 	}
 	// Broadcasting scalar path.
 	var opF func(x, y float32) float32

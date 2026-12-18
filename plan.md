@@ -1537,3 +1537,47 @@ the blocked kernel replaced M-split.
 queries **442 → 368 ms (1.20×)**, Diarize total **2679 → 2448 ms (1.09×)**.
 Bit-identical (5/5 WHO_DUMP), full who suite green (`TestParity` 2.94 s,
 `TestSmokeGraphs` 23.75 s), CLI re-validated (2 speakers, 6 turns).
+
+### Serial-op kernels: opSlice block-copy + broadcast-tiling SIMD (2026-12-18) — encoder 1.33×, bit-identical
+
+**Profile first** (user: "profile first, then assess"). New `zz_encprof_test.go`
+isolates `encoder_6000` (mel computed **once** outside the loop, `WHO_ENCPROF` for
+the cpuprof) — baseline **1677 ms**. pprof (8 reps): `gebpMicroKernel` 36.75%,
+`vecScaleAddAsm` 24.03%, `elementwiseBinaryF32` 2.48 s flat, `opSlice.func1` 2.09 s
+flat, `expF32Asm`, `opConv.func1`. Total samples 33.25 s over 15.08 s duration ⇒
+**only ~2.2× concurrency on the 8-core pin** — the encoder is far from parallel-
+saturated; the wall is *serial* ops. Assessment of the top items:
+- **gebp (NT matmul)** — already column-parallel (≤8 workers, work-throttled, the
+  documented 8-worker optimum) and at OpenBLAS parity. **Not the lever.**
+- **conv** — already parallelized via `parallelChunks` (`opConv.func1` cum 8.89 s
+  runs *inside* `parallelChunks.func1`). **Not the lever.**
+- **`opSlice`** — `copySlice` is a **per-element gather**: every output element runs
+  `decompose` + a rank-loop + `specs[i].idxs[coord[i]]` indirection. Serial (the
+  `.func1` is just the closure, not a goroutine). ~263 ms/run of pure wall time.
+- **`elementwiseBinaryF32`** — `opBinary`'s SIMD path needs *identical* shapes, so
+  every **broadcast** op (bias-add, gating) falls to a scalar loop *and*
+  `broadcastF32` first materializes the broadcast via memcpy. ~390 ms/run, serial.
+  (The earlier *parallelization* attempt was neutral — that was goroutine overhead on
+  hundreds of tiny ops; this is a **kernel-quality** fix, no goroutines.)
+
+**opSlice block-copy** (`ops_tensor.go`): when the innermost axis has step 1, every
+output run of `len(specs[rank-1].idxs)` elements maps to a **contiguous input range**
+(`inStrides[rank-1]==1` always), so the copy degenerates to a `copy()`/memcpy per run
+with an odometer over the outer coords — instead of decompose+indirection per element.
+Non-unit innermost step keeps the general gather. Bit-identical (same values copied).
+
+**Broadcast-tiling SIMD** (`ops_math.go`): new `simdBroadcastTiled(out, full, payload,
+p, reps, kind, fullIsFirst)` applies `VecAddTo`/`VecMulTo`/`VecScaleAddTo(…, -1)` per
+payload chunk when one operand's contiguous payload **tiles** the broadcast result
+(`tileRepeats`, e.g. bias `[256]` over `[1,600,256]`). `opBinary` routes to it before
+the scalar path (`kind≤2`; Add/Mul commutative, Sub honours `fullIsFirst`). **Bit-
+identical by construction** — elementwise ops have no cross-element reduction, so SIMD
+width never changes the result (unlike GEMM). It also **skips the broadcast
+materialization** (payload read per chunk is L1-resident), halving memory traffic.
+
+**Result (pinned, interleaved rounds):** encoder **1667 → 1243 ms (1.34×, −424 ms)**
+(3 rounds: 1243/1233/1255 vs 1667/1667/1668); full pipeline encoder **1.33×**,
+queries 1.04×, **Diarize total 2446 → 2045 ms (1.20×)**. Bit-identical (5/5 WHO_DUMP
+IDENTICAL vs stashed build), full who suite green (54.6 s), `/tmp/parity_check.sh`
+**8/8 PASS**, amd64 cross-build OK, CLI re-validated. `zz_encprof_test.go` committed
+as the encoder-isolation profiler.
