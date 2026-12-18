@@ -305,35 +305,39 @@ func conv2d(dst, src []float32, tIn, freqIn, r int, kern, bias []float32) {
 	// two variable-divisor div/mods per output element (~16M elements per
 	// 10 s audio); the loop-carried base removes them. Per-element arithmetic
 	// and accumulation order are unchanged, so results are bit-identical.
-	for t := 0; t < tOut; t++ {
-		t2 := t * 2
-		for f := 0; f < freqOut; f++ {
-			base := (t*freqOut + f) * 256
-			f2 := f * 2
-			for ch := 0; ch < 256; ch++ {
-				s := bias[ch]
-				for u := 0; u < 3; u++ {
-					h := t2 + u - 1
-					if h < 0 || h >= tIn {
-						continue
-					}
-					rowBase := h * freqIn
-					for v := 0; v < 3; v++ {
-						w := f2 + v - 1
-						if w < 0 || w >= freqIn {
+	// The t dimension is independent (each output row reads src, writes dst
+	// once), so it is split across workers — bit-identical at any worker count.
+	parallelRows(tOut, 4, func(t0, t1 int) {
+		for t := t0; t < t1; t++ {
+			t2 := t * 2
+			for f := 0; f < freqOut; f++ {
+				base := (t*freqOut + f) * 256
+				f2 := f * 2
+				for ch := 0; ch < 256; ch++ {
+					s := bias[ch]
+					for u := 0; u < 3; u++ {
+						h := t2 + u - 1
+						if h < 0 || h >= tIn {
 							continue
 						}
-						sc := 0
-						if r != 1 {
-							sc = ch
+						rowBase := h * freqIn
+						for v := 0; v < 3; v++ {
+							w := f2 + v - 1
+							if w < 0 || w >= freqIn {
+								continue
+							}
+							sc := 0
+							if r != 1 {
+								sc = ch
+							}
+							s += src[(rowBase+w)*r+sc] * kern[ch*9+u*3+v]
 						}
-						s += src[(rowBase+w)*r+sc] * kern[ch*9+u*3+v]
 					}
+					dst[base+ch] = s
 				}
-				dst[base+ch] = s
 			}
 		}
-	}
+	})
 	if r == 1 {
 		// conv0 SiLU epilogue: was a per-element scalar f64 exp inside the
 		// conv loop; now a chunked SIMD pass over the finished rows.
@@ -399,9 +403,14 @@ func (l encLayer) run(m *Model, sc *encoderScratch, t int) {
 
 // rmsNormRows normalises each row: y = x / rms(x) * w (NORM op).
 func rmsNormRows(dst, x, w []float32, rows, width int, eps float64) {
-	for r := 0; r < rows; r++ {
-		rmsNormInto(dst[r*width:(r+1)*width], x[r*width:(r+1)*width], w, eps)
-	}
+	// Rows are independent (each normalizes its own x→dst slice); splitting
+	// them is bit-identical. Decode calls this with rows=1, which falls below
+	// the parallel threshold and stays serial.
+	parallelRows(rows, 16, func(r0, r1 int) {
+		for r := r0; r < r1; r++ {
+			rmsNormInto(dst[r*width:(r+1)*width], x[r*width:(r+1)*width], w, eps)
+		}
+	})
 }
 
 // rmsNormInto normalizes one row into dst. The runtime kernel is in-place
@@ -477,11 +486,16 @@ func addBiasInPlace(dst []float32, bias []float32) {
 		return
 	}
 	// Whole-row tiling (the FFN bias case): one vector add per row. VecAdd is
-	// a plain FADD, so this is bit-identical to the scalar loop below.
+	// a plain FADD, so this is bit-identical to the scalar loop below. Rows
+	// are independent, so the tile loop is split across workers.
 	if len(dst)%n == 0 {
-		for off := 0; off < len(dst); off += n {
-			simd.VecAdd(dst[off:off+n], dst[off:off+n], bias)
-		}
+		rows := len(dst) / n
+		parallelRows(rows, 16, func(r0, r1 int) {
+			for r := r0; r < r1; r++ {
+				off := r * n
+				simd.VecAdd(dst[off:off+n], dst[off:off+n], bias)
+			}
+		})
 		return
 	}
 	for i := range dst {
@@ -494,34 +508,45 @@ func addBiasInPlace(dst []float32, bias []float32) {
 // bounded SIMD kernel; the scalar loop is the fallback.
 func siluGateInPlace(u, v, scratch []float32, rows, width int) {
 	n := rows * width
-	if simd.SiLUMulExpTo(u[:n], u[:n], v[:n], scratch[:n]) {
+	if n == 0 {
 		return
 	}
-	for r := 0; r < rows; r++ {
-		ur := u[r*width : (r+1)*width]
-		vr := v[r*width : (r+1)*width]
-		for i := range ur {
-			ur[i] = siluF32(ur[i]) * vr[i]
+	// Row-chunked parallel SiLU-gate. SiLUMulExpTo is a per-element map over
+	// disjoint slices, so chunking is bit-identical and exactly one goroutine
+	// writes each chunk. The kernel only rejects an input *before* writing dst,
+	// so a rejected chunk leaves its dst untouched and the scalar form
+	// recomputes that chunk safely (matching the original whole-buffer
+	// fallback's op order).
+	parallelRows(rows, 16, func(r0, r1 int) {
+		o0, o1 := r0*width, r1*width
+		if !simd.SiLUMulExpTo(u[o0:o1], u[o0:o1], v[o0:o1], scratch[o0:o1]) {
+			for i := o0; i < o1; i++ {
+				u[i] = siluF32(u[i]) * v[i]
+			}
 		}
-	}
+	})
 }
 
 // scaleResidualAdd computes x += (u + bias) * scale (RESIDUAL op). bias may
 // be nil when the layer has no bias.
 func scaleResidualAdd(x, u, bias []float32, rows, width int, scale float32) {
-	for r := 0; r < rows; r++ {
-		xr := x[r*width : (r+1)*width]
-		ur := u[r*width : (r+1)*width]
-		if bias == nil {
-			for i := range xr {
-				xr[i] += ur[i] * scale
+	// Rows are independent (x += f(u,bias) per row); splitting is bit-identical.
+	// Decode calls this with rows=1 → serial.
+	parallelRows(rows, 16, func(r0, r1 int) {
+		for r := r0; r < r1; r++ {
+			xr := x[r*width : (r+1)*width]
+			ur := u[r*width : (r+1)*width]
+			if bias == nil {
+				for i := range xr {
+					xr[i] += ur[i] * scale
+				}
+				continue
 			}
-			continue
+			for i := range xr {
+				xr[i] += (ur[i] + bias[i]) * scale
+			}
 		}
-		for i := range xr {
-			xr[i] += (ur[i] + bias[i]) * scale
-		}
-	}
+	})
 }
 
 // biasResidualAdd computes x += u + bias (RESIDUAL with scale 1).
@@ -536,26 +561,46 @@ func biasResidualAdd(x, u, bias []float32, rows, width int) {
 // stage fully succeeds, so the fallback can rerun safely.
 func gluInto(dst, u, bias, scratch []float32, rows, width int) {
 	n := rows * width
-	if n > 0 && len(scratch) >= n {
-		sr := scratch[:n]
-		ok := true
-		for r := 0; r < rows && ok; r++ {
-			ur := u[r*2*width : (r+1)*2*width]
-			g := sr[r*width : (r+1)*width]
-			ok = simd.VecAddTo(g, ur[width:2*width], bias[width:]) && simd.VecScaleTo(g, g, -1)
-		}
-		ok = ok && simd.ExpF32To(sr, sr)
-		if ok {
-			for r := 0; r < rows; r++ {
+	if n == 0 {
+		return
+	}
+	if len(scratch) >= n {
+		// Row-chunked parallel GLU. Each chunk negates its gate into a disjoint
+		// scratch range, runs the per-element exp kernel, and finishes; the
+		// kernel only rejects *before* writing, so a rejected chunk leaves dst
+		// untouched and recomputes that chunk with the scalar form (matching the
+		// original whole-buffer fallback). Chunking is bit-identical: exp and the
+		// finish are per-element, and one goroutine owns each row.
+		parallelRows(rows, 16, func(r0, r1 int) {
+			o0 := r0 * width
+			sr := scratch[o0 : o0+(r1-r0)*width]
+			ok := true
+			for r := r0; r < r1 && ok; r++ {
+				ur := u[r*2*width : (r+1)*2*width]
+				g := sr[(r-r0)*width : (r-r0+1)*width]
+				ok = simd.VecAddTo(g, ur[width:2*width], bias[width:]) && simd.VecScaleTo(g, g, -1)
+			}
+			ok = ok && simd.ExpF32To(sr, sr)
+			if ok {
+				for r := r0; r < r1; r++ {
+					ur := u[r*2*width : (r+1)*2*width]
+					dr := dst[r*width : (r+1)*width]
+					g := sr[(r-r0)*width : (r-r0+1)*width]
+					for c := range dr {
+						dr[c] = (ur[c] + bias[c]) / (1 + g[c])
+					}
+				}
+				return
+			}
+			for r := r0; r < r1; r++ {
 				ur := u[r*2*width : (r+1)*2*width]
 				dr := dst[r*width : (r+1)*width]
-				g := sr[r*width : (r+1)*width]
-				for c := range dr {
-					dr[c] = (ur[c] + bias[c]) / (1 + g[c])
+				for c := 0; c < width; c++ {
+					dr[c] = (ur[c] + bias[c]) * sigmoidF32(ur[width+c]+bias[width+c])
 				}
 			}
-			return
-		}
+		})
+		return
 	}
 	for r := 0; r < rows; r++ {
 		ur := u[r*2*width : (r+1)*2*width]
@@ -625,16 +670,20 @@ func depthwiseSilu(dst, src, kern, bias, scratch []float32, t, width int) {
 // [rows][heads*dim]; rotation pairs are (j, j+dim/2) within each head. When
 // ropeT is non-nil the precomputed rotary table is used; nil skips rotation.
 func headNormRows(x, w []float32, rows, dim, heads, pos int, ropeT []float32) {
-	for r := 0; r < rows; r++ {
-		base := r * heads * dim
-		for h := 0; h < heads; h++ {
-			off := base + h*dim
-			rmsNormInto(x[off:off+dim], x[off:off+dim], w, rmsEps)
-			if ropeT != nil {
-				applyRoPEInPlaceT(x[off:off+dim], ropeT, pos+r, dim)
+	// Rows are independent (in-place per-row norm+rope on disjoint slices);
+	// splitting is bit-identical. Decode calls this with rows=1 → serial.
+	parallelRows(rows, 16, func(r0, r1 int) {
+		for r := r0; r < r1; r++ {
+			base := r * heads * dim
+			for h := 0; h < heads; h++ {
+				off := base + h*dim
+				rmsNormInto(x[off:off+dim], x[off:off+dim], w, rmsEps)
+				if ropeT != nil {
+					applyRoPEInPlaceT(x[off:off+dim], ropeT, pos+r, dim)
+				}
 			}
 		}
-	}
+	})
 }
 
 // buildRoPETable precomputes cos/sin pairs for positions 0..maxPos-1 and

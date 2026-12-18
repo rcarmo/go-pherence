@@ -668,12 +668,77 @@ gap is still non-GEMM.)
 head × 8 heads × ~46 layers — they run ~78 GF/s, ~3× below the 247 peak.
 
 **Direction: optimize the non-GEMM work (attention first, then exp/SiLU and
-conv/subsample). The GEMM kernel is done.**
+conv/subsample). The GEMM kernel is done.** *(Correction 2026-12-18: attend
+was already 8-head parallel; the real serial cost was conv2d + the elementwise
+passes — see Item 6.)*
 
 **pprof caveat:** caller attribution for `gebpMicroKernel` is broken (asm
 unwinding) — it shows 88.85% flat with *no* caller, and `encodeAudio` /
 `SgemmNTPrepackedParallelTo.func1` show misleadingly low cum. In-situ GEMM
 throughput had to be measured by instrumenting `gemmRowsP`, not read off pprof.
+
+### Item 6 — parallelize the encoder's serial non-GEMM passes: encodeAudio 9.55 s → 7.94 s (2026-12-18)
+
+Item 5 localized the encoder gap to ~2.53 s of non-GEMM work inside the 9.55 s
+encodeAudio. A per-phase wall measurement (COHERE_PHASE_STATS instrumentation,
+now reverted) pinpointed exactly where it was:
+
+| phase | wall | parallel? |
+|---|---|---|
+| conv2d (subsample) | 834 ms | **serial** scalar |
+| siluGate | 570 ms | **serial** |
+| attend | 476 ms | no (8-head parallel) |
+| dwSilu | 165 ms | **serial** |
+| glu | 133 ms | **serial** |
+| resid | 98 ms | **serial** |
+| headNorm | 90 ms | **serial** |
+| biasAdd | 70 ms | **serial** |
+| rmsNorm | 52 ms | **serial** |
+
+Item 5's "attention first" guess was wrong — attend was already 8-head
+parallel. The real gap was ~2.0 s of **serial compute-bound** elementwise/conv
+work. All of it is a pure per-element map (each output element is computed
+identically no matter which worker computes it, and exactly one writer owns
+each output), so row/chunk splitting is bit-identical — the same argument that
+makes the load-time and attention parallelizations parity-safe.
+
+**Fix:** a new `parallelRows(rows, minChunk, fn)` helper
+(`model/cohereasrv2/parallel.go`) splits [0,rows) into up to 8 contiguous
+ranges, runs `fn(lo,hi)` per goroutine, and falls back to a serial inline call
+when `GOMAXPROCS < 2` or `rows < 2*minChunk`. Applied to conv2d (output t
+dimension), siluInPlace (4096-elem blocks, goroutine-local scratch),
+siluGateInPlace (per-chunk SiLUMulExpTo over disjoint scratch — the kernel only
+rejects *before* writing dst, so a rejected chunk safely falls back to scalar),
+and rmsNormRows / headNormRows / scaleResidualAdd / addBiasInPlace / gluInto
+(all row-split).
+
+**Decode safety:** rmsNormRows / headNormRows / scaleResidualAdd /
+siluGateInPlace are also called from `decodeStep`, but autoregressive generation
+runs with rows=1, below the parallel threshold (2*minChunk=32), so those stay
+serial inline — the decode loop and the item-4 GOMAXPROCS=4 optimization are
+untouched.
+
+**Result (atp-35s, gp=8, pinned big cores, load <0.5):**
+
+| metric | before | after |
+|---|---|---|
+| **encodeAudio wall** | 9.55 s | **7.94 s** |
+| conv2d | 834 ms | 123 ms (6.8×) |
+| siluGate | 570 ms | 109 ms (5.2×) |
+| non-GEMM total | 2.53 s | **1.03 s** |
+| GEMM (parity, unchanged) | 6.91 s | 6.91 s |
+
+Go's non-GEMM (1.03 s) is now within C's estimated ~0.93 s (item 5), and the
+GEMM is at OpenBLAS parity — so the encoder *compute* is at parity with C (Go
+encodeAudio 7.94 s vs C's ~8.0 s encoder; the end-to-end CLI encoder_ms, which
+also carries mel, to be confirmed on an idle machine). Parity 8/8 +
+TestDecoderSequences 35/35 bit-identical.
+
+**Remaining encoder non-GEMM (1.03 s):** attend 474 ms (already 8-head
+parallel — further gains need kernel work), dwSilu ~170 ms (serial ConvDW9To
+kernel; parallelizing needs a row-range kernel variant in backends/simd),
+conv2d 123 ms (already parallel). The encoder no longer justifies further work;
+the remaining gap to C is decode + end-to-end overhead.
 
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 

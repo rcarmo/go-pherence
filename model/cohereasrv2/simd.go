@@ -56,27 +56,34 @@ func siluMulRow(dst, a, b []float32) {
 // do not need a large auxiliary buffer.
 func siluInPlace(x []float32) {
 	const block = 4096
-	var scratch [block]float32
-	for off := 0; off < len(x); off += block {
-		end := off + block
-		if end > len(x) {
-			end = len(x)
-		}
-		xb := x[off:end]
-		sc := scratch[:len(xb)]
-		if simd.VecScaleTo(sc, xb, -1) && simd.ExpF32To(sc, sc) {
-			if simd.SiLUFinishTo(xb, sc) {
+	// Blocks are independent (each reads/writes only its own x range plus a
+	// goroutine-local scratch), so the block range is split across workers —
+	// bit-identical at any worker count. Each worker owns its scratch copy.
+	nblocks := (len(x) + block - 1) / block
+	parallelRows(nblocks, 4, func(b0, b1 int) {
+		var scratch [block]float32
+		for b := b0; b < b1; b++ {
+			off := b * block
+			end := off + block
+			if end > len(x) {
+				end = len(x)
+			}
+			xb := x[off:end]
+			sc := scratch[:len(xb)]
+			if simd.VecScaleTo(sc, xb, -1) && simd.ExpF32To(sc, sc) {
+				if simd.SiLUFinishTo(xb, sc) {
+					continue
+				}
+				for i, v := range xb {
+					xb[i] = v / (1 + sc[i])
+				}
 				continue
 			}
 			for i, v := range xb {
-				xb[i] = v / (1 + sc[i])
+				xb[i] = siluF32(v)
 			}
-			continue
 		}
-		for i, v := range xb {
-			xb[i] = siluF32(v)
-		}
-	}
+	})
 }
 
 // softmaxRow computes in-place softmax over x[0:n] with max subtraction.

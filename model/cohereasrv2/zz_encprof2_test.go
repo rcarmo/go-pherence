@@ -35,14 +35,21 @@ func TestProfileEncodeClean(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := pprof.StartCPUProfile(f); err != nil {
-		t.Fatal(err)
+	profiling := os.Getenv("PROF_CPU") != ""
+	if profiling {
+		if err := pprof.StartCPUProfile(f); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t0 := time.Now()
 	if _, err := m.encodeAudio(mel, frames, nil); err != nil {
-		pprof.StopCPUProfile()
+		if profiling {
+			pprof.StopCPUProfile()
+		}
 		t.Fatal(err)
 	}
-	pprof.StopCPUProfile()
+	if profiling {
+		pprof.StopCPUProfile()
+	}
 	t.Logf("encodeAudio wall = %v", time.Since(t0).Round(time.Millisecond))
 }
