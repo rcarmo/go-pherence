@@ -32,6 +32,7 @@ type options struct {
 	silent       bool
 	listLangs    bool
 	capabilities bool
+	bf16Decode   bool
 }
 
 type stringSlice []string
@@ -64,6 +65,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.BoolVar(&opts.silent, "silent", false, "Suppress progress output on stderr")
 	fs.BoolVar(&opts.listLangs, "list-languages", false, "Print supported languages and exit")
 	fs.BoolVar(&opts.capabilities, "capabilities", false, "Print native CPU/SIMD capabilities and exit")
+	fs.BoolVar(&opts.bf16Decode, "bf16-decode", false, "Run decode GEMVs on BF16 round-to-nearest weight copies (halves decode weight bandwidth; transcript may differ from the F32 reference)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -97,6 +99,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer model.Close()
+	if opts.bf16Decode {
+		model.EnableBF16Decode()
+	}
 	if !opts.silent {
 		fmt.Fprintf(stderr, "loaded in %s\n", time.Since(started).Round(time.Millisecond))
 	}

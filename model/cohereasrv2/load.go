@@ -56,6 +56,10 @@ type Model struct {
 	emb     []float32 // [VocabSize,DecHidden] (tied LM head)
 	decNorm []float32
 	dec     []decLayer
+	// embBf is the BF16 round-to-nearest copy of emb for the batch=1 LM-head
+	// GEMV; bf16Decode gates the BF16 decode path (see EnableBF16Decode).
+	embBf      []uint16
+	bf16Decode bool
 	// ropeEnc/ropeDec hold precomputed cos/sin rotary tables (see
 	// buildRoPETable) so attention head-norm never recomputes pow/cos/sin
 	// per element. Encoder positions stay below 512 (35 s audio caps the
@@ -140,6 +144,14 @@ type decLayer struct {
 	gateW   []float32 // [DecInter,DecHidden]
 	upW     []float32
 	downW   []float32 // [DecHidden,DecInter]
+
+	// BF16 round-to-nearest copies of the nine matrices the autoregressive
+	// (batch=1) decode GEMV streams, so decode can read half the weight bytes
+	// per token. Populated by EnableBF16Decode; nil keeps the F32 path. The
+	// batched prompt pass and the encoder keep using the F32 weights.
+	selfQWBf, selfKWBf, selfVWBf, selfOWBf []uint16
+	crossQWBf, crossOWBf                   []uint16
+	gateWBf, upWBf, downWBf                []uint16
 }
 
 type timingBlock struct {

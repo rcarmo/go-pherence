@@ -775,6 +775,51 @@ bit-identical to before and matching C. Parity 8/8 + TestDecoderSequences 35/35
 The kernel change is bit-exact for who/nemo too (the other
 `SgemmNTPrepackedParallelTo` callers); who's smoke test passes.
 
+### Item 8 — BF16 decode weights for Cohere: parity-safe but only 6%; the C gap is non-GEMM overhead (2026-12-18)
+
+**Hypothesis**: decode is DRAM-bandwidth-bound (~537 MB/token F32 weights ×
+169 tok), so streaming BF16 copies (half the bytes) through the 8-row NEON BF16
+kernel should ~2× decode GEMV. **Verdict: parity-safe but only 6% end-to-end —
+does NOT beat C (2.7 s). Kept as opt-in `-bf16-decode`; default F32 path
+unchanged (parity 8/8).**
+
+What was built:
+
+- `model/cohereasrv2/bf16.go`: `toBF16Round` (round-to-nearest-even, NOT
+  truncation — halves the worst-case error and keeps it zero-mean, which matters
+  for byte-exact transcript parity vs the F32 C oracle), `EnableBF16Decode`
+  (BF16 copies of the 9 decode-GEMV matrices/layer + tied LM head, ~285 MB),
+  `decGemm` (batch=1 → `simd.GemvRowsBF16Parallel` fast 8-row kernel; batched
+  prompt rows / missing copy / shape rejection → F32 `gemmRows`).
+- `decoder.go`: all 10 decode GEMVs routed through `m.decGemm`.
+- CLI `-bf16-decode` flag.
+
+Result (atp-35s, 169 tok, gp=4, pinned big cores):
+
+| | F32 | BF16 | C |
+|---|---|---|---|
+| decode | 3.33 s | **3.13 s (−6%)** | 2.7 s |
+| transcript | oracle | **4/4 fixtures + atp-35s byte-exact** | — |
+
+Why it does not beat C:
+
+- A faithful decode-pattern benchmark (cycling the 537 MB weight set DRAM-cold,
+  4 workers, per-call overhead included) shows the BF16 kernel **is 1.41×
+  faster in isolation** (12.78 vs 9.08 G elem/s).
+- In-situ it is only ~1.08×: the decode pattern's F32 GEMV already runs ~36 GB/s
+  (near the DRAM roofline, and above the isolated benchmark's 9.08 G/s from
+  cache warmth), so halving bytes helps less than the microbench suggests.
+- Go's F32 GEMV (~36 GB/s) roughly **matches C**: C's entire 2.7 s decode ≈
+  Go's GEMV-only time, i.e. C is ~100% GEMV with near-zero overhead.
+- The remaining 0.6 s Go-vs-C gap is **non-GEMM runtime overhead**: per-GEMV
+  goroutine spawn/`wg.Wait` sync (~12 k calls), scheduler, GC, attention — which
+  C's tight OpenMP + OpenBLAS does not have. BF16 touches none of it.
+
+Direction: beating C means attacking the overhead, not the GEMM — a persistent
+pinned worker pool (kill per-GEMV spawn/sync) + an attention rows=1 fast path.
+Stacked they should land ~2.8–3.0 s (near C, not clearly under). BF16 (6%)
+combines with those.
+
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
 The gp=12 decode collapse (1594 ms vs 652 ms at gp=8) is a big.LITTLE
@@ -1241,3 +1286,28 @@ repo test clip (`en_us-1852__row_000300.wav`, sha256 `f9dbd128…2039`, weights
 sha256 `4b59b6ce…d14` == LFS oid): coherent transcript matching 2B's wording
 apart from the trailing citation, 41 monotonic word timestamps, encode 3.0s vs
 2B 9.0s, decode 1.6s vs 3.1s on this host; deterministic across runs.
+
+## Vulkan zero-copy offload — reassess before pursuing (2026-12-16, CIX P1 / Mali-G720)
+
+Host checked (CIX P1, aarch64, `6.18.65-current-cix-p1`, panthor + linlondp):
+`GPU0 Mali-G720 MC10` (integrated, panvk / Mesa 26.1.6-1~bpo13+1, Vulkan 1.4.354,
+**non-conformant** conformance 0.0.0.0); `GPU1` llvmpipe.
+
+`vulkaninfo` memory model (UMA): 1 heap, 46.85 GiB `DEVICE_LOCAL`. `type[0]`
+`DEVICE_LOCAL` only; `type[1]` `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT` (same
+heap). Relevant extensions present: `VK_EXT_external_memory_dma_buf`,
+`VK_KHR_external_memory{,_fd}`, `VK_KHR_external_{semaphore,fence}(_fd)`,
+`VK_EXT_external_memory_acquire_unmodified`, `VK_EXT_map_memory_placed`.
+**Not advertised:** `VK_EXT_external_memory_host` (no arbitrary CPU `malloc`
+pointer import).
+
+Implication: a Vulkan-allocated type[1] buffer is theoretically zero-copy
+CPU↔GPU (map + same UMA pages, host-coherent), and dma-buf import/export is
+theoretically viable for cross-subsystem sharing (CPU via mmap of the dmabuf).
+But there is no zero-copy path for existing CPU-owned allocations without
+copy/redesign, and panvk is non-conformant on this stack. **Further
+acceleration using Vulkan compute kernels and these zero-copy techniques needs
+to be reassessed** (driver maturity/conformance, which ops map well to
+Mali-G720/panvk, buffer-layout/usage constraints, and whether the
+bandwidth/dispatch overhead beats the current CPU NEON path) before any
+implementation work.

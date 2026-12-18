@@ -59,9 +59,9 @@ func (m *Model) decodeStep(d *decoderState, s *session, tokens []int, pos, rows 
 		l := &m.dec[i]
 		// Self-attention with KV cache: 4 KV heads, causal mask when rows > 1.
 		rmsNormRows(d.z[:rows*w], d.x[:rows*w], l.selfNorm, rows, w, rmsEps)
-		gemmRows(d.q[:rows*w], d.z[:rows*w], l.selfQW, rows, w, w)
-		gemmRows(d.k[:rows*KVHidden], d.z[:rows*w], l.selfKW, rows, KVHidden, w)
-		gemmRows(d.val[:rows*KVHidden], d.z[:rows*w], l.selfVW, rows, KVHidden, w)
+		m.decGemm(d.q[:rows*w], d.z[:rows*w], l.selfQW, l.selfQWBf, rows, w, w)
+		m.decGemm(d.k[:rows*KVHidden], d.z[:rows*w], l.selfKW, l.selfKWBf, rows, KVHidden, w)
+		m.decGemm(d.val[:rows*KVHidden], d.z[:rows*w], l.selfVW, l.selfVWBf, rows, KVHidden, w)
 		headNormRows(d.q[:rows*w], l.selfQN, rows, 128, 8, pos, s.m.ropeDec)
 		headNormRows(d.k[:rows*KVHidden], l.selfKN, rows, 128, 4, pos, s.m.ropeDec)
 		// CACHE: append values at pos.
@@ -71,23 +71,23 @@ func (m *Model) decodeStep(d *decoderState, s *session, tokens []int, pos, rows 
 		copy(cacheVal[pos*KVHidden:(pos+rows)*KVHidden], d.val[:rows*KVHidden])
 		scratch := d.scores[i*MaxNewLimit*MaxNewLimit : (i+1)*MaxNewLimit*MaxNewLimit]
 		attend(d.att[:rows*w], d.q[:rows*w], cacheKey, cacheVal, rows, pos+rows, 128, 4, false, scratch, nil)
-		gemmRows(d.z[:rows*w], d.att[:rows*w], l.selfOW, rows, w, w)
+		m.decGemm(d.z[:rows*w], d.att[:rows*w], l.selfOW, l.selfOWBf, rows, w, w)
 		biasResidualAdd(d.x[:rows*w], d.z[:rows*w], nil, rows, w)
 		// Cross-attention over the encoder session.
 		rmsNormRows(d.z[:rows*w], d.x[:rows*w], l.crossNorm, rows, w, rmsEps)
-		gemmRows(d.q[:rows*w], d.z[:rows*w], l.crossQW, rows, w, w)
+		m.decGemm(d.q[:rows*w], d.z[:rows*w], l.crossQW, l.crossQWBf, rows, w, w)
 		headNormRows(d.q[:rows*w], l.crossQN, rows, 128, 8, 0, nil)
 		// Cross-attention K/V are head-major: contiguous per head, ~15x the
 		// effective bandwidth of the old row-major layout under cold cache.
 		attend(d.att[:rows*w], d.q[:rows*w], s.audioKey[i], s.audioVal[i], rows, s.t, 128, 8, true, scratch, nil)
-		gemmRows(d.z[:rows*w], d.att[:rows*w], l.crossOW, rows, w, w)
+		m.decGemm(d.z[:rows*w], d.att[:rows*w], l.crossOW, l.crossOWBf, rows, w, w)
 		biasResidualAdd(d.x[:rows*w], d.z[:rows*w], nil, rows, w)
 		// FFN (no biases, full residual).
 		rmsNormRows(d.z[:rows*w], d.x[:rows*w], l.ffnNorm, rows, w, rmsEps)
-		gemmRows(d.u[:rows*DecInter], d.z[:rows*w], l.gateW, rows, DecInter, w)
-		gemmRows(d.v[:rows*DecInter], d.z[:rows*w], l.upW, rows, DecInter, w)
+		m.decGemm(d.u[:rows*DecInter], d.z[:rows*w], l.gateW, l.gateWBf, rows, DecInter, w)
+		m.decGemm(d.v[:rows*DecInter], d.z[:rows*w], l.upW, l.upWBf, rows, DecInter, w)
 		siluGateInPlace(d.u[:rows*DecInter], d.v[:rows*DecInter], d.siluScratch[:rows*DecInter], rows, DecInter)
-		gemmRows(d.z[:rows*w], d.u[:rows*DecInter], l.downW, rows, w, DecInter)
+		m.decGemm(d.z[:rows*w], d.u[:rows*DecInter], l.downW, l.downWBf, rows, w, DecInter)
 		scaleResidualAdd(d.x[:rows*w], d.z[:rows*w], nil, rows, w, 1)
 	}
 	// Final norm on the last row, then tied-embedding logits. The projection
@@ -97,7 +97,7 @@ func (m *Model) decodeStep(d *decoderState, s *session, tokens []int, pos, rows 
 	last := d.x[(rows-1)*w : rows*w]
 	normed := d.z[:w]
 	rmsNormInto(normed, last, m.decNorm, rmsEps)
-	gemmRows(d.logits, normed, m.emb, 1, VocabSize, DecHidden)
+	m.decGemm(d.logits, normed, m.emb, m.embBf, 1, VocabSize, DecHidden)
 }
 
 // topToken mirrors the reference argmax: strictly-greater comparisons, -1 on
