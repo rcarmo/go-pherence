@@ -122,38 +122,43 @@ func (ex *executor) opConv(n *nodeSpec) error {
 			K := ks[0]
 			pad := padBegin[0]
 			for nn := 0; nn < NN; nn++ {
-				for m := 0; m < M; m++ {
-					inBase := (m / Mg) * Cg
-					outBase := nn*outStrides[0] + m*outStrides[1]
-					if bias != nil {
-						bv := bias[m]
-						for op := 0; op < OT; op++ {
-							out[outBase+op] = bv
+				// Output channels are independent: channel m writes only the
+				// disjoint slice out[nn*outStrides[0]+m*outStrides[1] : +OT], so
+				// the channel loop parallelizes bit-identically across workers.
+				parallelChunks(M, whoConvMinChan, func(mLo, mHi int) {
+					for m := mLo; m < mHi; m++ {
+						inBase := (m / Mg) * Cg
+						outBase := nn*outStrides[0] + m*outStrides[1]
+						if bias != nil {
+							bv := bias[m]
+							for op := 0; op < OT; op++ {
+								out[outBase+op] = bv
+							}
 						}
-					}
-					for c := 0; c < Cg; c++ {
-						xChanBase := nn*xStrides[0] + (inBase+c)*xStrides[1]
-						wBase := m*wStrides[0] + c*wStrides[1]
-						for k := 0; k < K; k++ {
-							wv := w.f32[wBase+k*kStrides[0]]
-							oLo := pad - k
-							if oLo < 0 {
-								oLo = 0
-							}
-							oHi := T + pad - k
-							if oHi > OT {
-								oHi = OT
-							}
-							off := k - pad
-							outSeg := out[outBase+oLo : outBase+oHi]
-							if !simd.VecScaleAddTo(outSeg, outSeg, x.f32[xChanBase+oLo+off:xChanBase+oHi+off], wv) {
-								for o := oLo; o < oHi; o++ {
-									out[outBase+o] += x.f32[xChanBase+o+off] * wv
+						for c := 0; c < Cg; c++ {
+							xChanBase := nn*xStrides[0] + (inBase+c)*xStrides[1]
+							wBase := m*wStrides[0] + c*wStrides[1]
+							for k := 0; k < K; k++ {
+								wv := w.f32[wBase+k*kStrides[0]]
+								oLo := pad - k
+								if oLo < 0 {
+									oLo = 0
+								}
+								oHi := T + pad - k
+								if oHi > OT {
+									oHi = OT
+								}
+								off := k - pad
+								outSeg := out[outBase+oLo : outBase+oHi]
+								if !simd.VecScaleAddTo(outSeg, outSeg, x.f32[xChanBase+oLo+off:xChanBase+oHi+off], wv) {
+									for o := oLo; o < oHi; o++ {
+										out[outBase+o] += x.f32[xChanBase+o+off] * wv
+									}
 								}
 							}
 						}
 					}
-				}
+				})
 			}
 			ex.set(n, f32Value(outShape, out))
 			return nil

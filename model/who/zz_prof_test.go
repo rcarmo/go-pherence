@@ -97,3 +97,76 @@ func TestZZProfile(t *testing.T) {
 	t.Logf("  graphs  : %8.1f ms", float64((encTime+qTime).Microseconds())/1000/n)
 	t.Logf("  total   : %8.1f ms", float64(totTime.Microseconds())/1000/n)
 }
+
+// TestZZGraphWidth analyzes each Who graph's dependency structure: it computes
+// every node's level (longest path from a graph input/constant) and reports the
+// level count and per-level node counts. A graph with many nodes spread over
+// few levels (high width) has headroom for graph-level (node) parallelism; a
+// narrow deep chain does not.
+func TestZZGraphWidth(t *testing.T) {
+	dir := os.Getenv("WHO_NATIVE_DIR")
+	if dir == "" {
+		t.Skip("set WHO_NATIVE_DIR to run")
+	}
+	m, err := Load(dir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	for _, gname := range []string{"encoder_6000", "queries_6000"} {
+		g, ok := m.Graph(gname)
+		if !ok {
+			t.Logf("%s: absent", gname)
+			continue
+		}
+		producedBy := make(map[string]int, len(g.Nodes))
+		for i, n := range g.Nodes {
+			for _, o := range n.Outputs {
+				producedBy[o] = i
+			}
+		}
+		inputSet := make(map[string]bool, len(g.Inputs))
+		for _, in := range g.Inputs {
+			inputSet[in.Name] = true
+		}
+		order, err := g.topoSort()
+		if err != nil {
+			t.Fatalf("%s topoSort: %v", gname, err)
+		}
+		level := make([]int, len(g.Nodes))
+		for _, i := range order {
+			maxIn := -1
+			for _, in := range g.Nodes[i].Inputs {
+				if in == "" || inputSet[in] {
+					continue
+				}
+				if _, isInit := g.tensors[in]; isInit {
+					continue
+				}
+				if pi, ok := producedBy[in]; ok && level[pi] > maxIn {
+					maxIn = level[pi]
+				}
+			}
+			level[i] = maxIn + 1
+		}
+		hist := make(map[int]int)
+		maxLevel := 0
+		for _, l := range level {
+			hist[l]++
+			if l > maxLevel {
+				maxLevel = l
+			}
+		}
+		maxWidth, numLevels, sumWidth := 0, 0, 0
+		for l := 0; l <= maxLevel; l++ {
+			if hist[l] > 0 {
+				numLevels++
+				sumWidth += hist[l]
+				if hist[l] > maxWidth {
+					maxWidth = hist[l]
+				}
+			}
+		}
+		t.Logf("%s: %d nodes, %d levels, max width %d, avg width %.2f",
+			gname, len(g.Nodes), numLevels, maxWidth, float64(sumWidth)/float64(numLevels))
+	}
+}

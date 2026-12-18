@@ -1446,3 +1446,44 @@ parallelization is the remaining big lever** but is complex and contention-
 sensitive; left as follow-up. A gated stage-timing/pprof harness lives in
 `model/who/zz_prof_test.go` (`WHO_NATIVE_DIR` + `WHO_WAV`, optional `WHO_REPS` /
 `WHO_CPUPROF`).
+
+### Op-level parallelization (2026-12-18): Conv output-channel loop — encoder 1.41× under pinning
+
+A graph-width analysis (`TestZZGraphWidth`, `zz_prof_test.go`) showed the encoder
+is a near-**pure sequential chain**: `encoder_6000` is 458 nodes over 368 levels,
+**max width 4, avg width 1.24** — so graph-level (node) parallelism is a dead end
+for the 84% encoder, and the lever must be **intra-op parallelism** (parallelizing
+the work *inside* heavy nodes). (`queries_6000` is wider — 1392 nodes, avg width
+3.33, max 478 — but it is only ~17% of the time.)
+
+Added `model/who/parallel.go` (`parallelChunks`: splits `[0,n)` into up to 8
+contiguous ranges run as `fn(lo,hi)` goroutines — the same bit-identical argument
+as cohereasrv2's `parallelRows`, since each output element is computed identically
+and has exactly one writer; falls back to an inline `fn(0,n)` when
+`GOMAXPROCS<2` or `n < 2*minChunk`). Parallelized the **`sr==1` Conv fast path's
+output-channel loop** (`ops_conv.go`): channel `m` writes only the disjoint slice
+`out[nn*outStrides[0]+m*outStrides[1] : +OT]`, so the `for m` loop parallelizes
+bit-identically; `whoConvMinChan=16` keeps spawn overhead below the compute on
+small convs.
+
+**Result (pinned to big cores, `taskset -c 0,1,6-11 GOMAXPROCS=8` — the CLI
+context):** encoder **2554 → 1806 ms (1.41×)**, Diarize total **3362 → 2665 ms
+(1.26×)** across 3 interleaved rounds. **Bit-identical** — the 5-tensor
+`WHO_DUMP_DIR` dump (mel_padded / memory / frames / presence / masks) diffs
+IDENTICAL vs the serial build; full `go test ./model/who/` suite green.
+
+**Negative results (recorded):**
+- **Broadcast-elementwise parallelization** (wrapping the `elementwiseBinaryF32`
+  loops in `parallelChunks`): **neutral under pinning (~1810 vs ~1814 ms) and a
+  ~400 ms regression unpinned.** Hundreds of broadcast ops each spawn workers, and
+  the per-call goroutine overhead — amplified by unpinned LITTLE cores and host
+  load — swamps the tiny gain on cache-resident ops. Reverted (`value.go` stays at
+  HEAD). The same-shape Add/Sub/Mul path is fast SIMD kernels on cache-resident
+  tensors, so it is left untouched too (parallelizing it would only add overhead).
+- **Pinning matters more than expected:** simply running the encoder pinned to big
+  cores drops it ~2100 → ~1810 ms (unpinned runs spill onto the 4 slow A520 cores).
+  The CLI already pins (`PinToPerformanceCores`); the test harness does not, so
+  harness numbers are pessimistic relative to the CLI.
+- Graph-level (wave) parallelization was considered and set aside: it would help
+  only the queries graph (~17%) and require refactoring the `ex.vals` map to
+  slots; the encoder's avg width 1.24 leaves it ~1.1–1.2× at best.
