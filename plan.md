@@ -1,6 +1,6 @@
 # go-pherence — Cohere Transcribe 2.0 (ASR v2, 2B) native Go port
 
-## CURRENT: parity verified (Go == C byte-exact); active work = closing the C-vs-Go perf gap — decode wants ≤5 OS threads (2026-12-17)
+## CURRENT: parity verified (Go == C byte-exact); decode fixed (≤5 threads), encoder GEMM at OpenBLAS parity — remaining gap is non-GEMM work (2026-12-18)
 
 **Parity is done and stable.** Go reproduces the C reference byte-exactly on
 all fixtures; the earlier garbage-transcript saga was **corrupt model weights
@@ -36,7 +36,7 @@ full count. A runtime switch reproduces the start-up gp=4 speed: atp-35s
 **decode 5.2 s → 3.27 s** (enc unchanged 10.8 s); **parity 8/8 +
 `TestDecoderSequences` 35/35** (worker count only — per-row accumulation order
 untouched, bit-safe). Decode gap vs C is now **1.21×** (3.27 vs 2.7 s); the
-**encoder** (gebp vs OpenBLAS SGEMM, 10.8 vs 8.0 s) is the dominant remaining
+**encoder** (10.8 vs 8.0 s — Item 5: its GEMM is at OpenBLAS parity, so the gap is non-GEMM work) is the dominant remaining
 gap. Do NOT re-attempt the reverted GEMV worker caps — they capture none of this.
 
 **Important triage fact:** `TestEncoderParity` vs the **HF torch oracle** is a
@@ -610,18 +610,70 @@ changes the worker count, and per-row accumulation order is untouched (each
 worker still owns disjoint output rows), so it is bit-safe. Decode gap vs C is
 now **1.21×** (3.27 vs 2.7 s).
 
-Remaining ideas if more is wanted:
-- **Persistent pinned decode pool** (≤5 workers pinned to big cores) — avoids
-  per-segment GOMAXPROCS churn on multi-segment audio (>35 s), where the switch
-  runs once per segment.
-- **Mechanism**: `perf stat` memory bandwidth / cache-miss at gp=4 vs gp=8 to
-  confirm whether it is DRAM contention or scheduler spin (the fix works
-  regardless, but the root cause is still unidentified).
+**Mechanism (resolved 2026-12-18, `perf stat` on the isolated decode GEMV,
+pinned; `backends/simd/runtime/zz_mech_test.go`, `ZZ_MECH=1`).** gp=8 vs gp=4
+streaming the same 57 GB: backend-stalled cycles are **71.6% vs 68.9%** of
+total and `stall_backend_mem` accounts for ~*all* of the backend stalls
+(9.50 G), with **similar (actually lower) LLC-load-miss counts** (288 M vs
+370 M) and **zero context switches**. Same misses but +38% stall cycles ⇒ the
+DRAM subsystem is **less efficient per byte with 8 concurrent weight-stream
+readers** (row/bank/queue contention), plus a secondary ~20% instruction
+overhead (12.1 G vs 10.1 G) from the extra goroutines/barriers. It is a
+*total active OS-thread* effect — which is exactly why capping only the GEMV
+worker count (leaving GOMAXPROCS=8) does not help while dropping GOMAXPROCS
+does. At gp=4 each decode shape already runs 31–46 GB/s — at the DRAM
+roofline; no headroom remains at 4 threads.
+
+Remaining idea: a **persistent pinned decode pool** (≤5 workers pinned to big
+cores) would avoid the per-segment GOMAXPROCS churn on multi-segment audio
+(>35 s), where the switch runs once per segment.
 
 **End-to-end state after the fix:** Go wall ≈ 10.8 (enc) + 3.27 (dec) = 14.1 s
 vs C's 10.7 s. The **encoder** (gebp microkernel vs OpenBLAS SGEMM, 10.8 vs
-8.0 s = 1.35×) is now the dominant remaining gap; the encoder kernel is the
-bigger investment.
+8.0 s = 1.35×) is now the dominant
+remaining gap — but see Item 5: the encoder GEMM kernel is at OpenBLAS parity,
+so the gap is non-GEMM work (attention/conv/exp), not the kernel.
+
+### Item 5 — encoder GEMM is at OpenBLAS parity; the 1.35× gap is 100% non-GEMM (2026-12-18)
+
+**The 'gebp is slower than OpenBLAS' premise was WRONG — the encoder GEMM kernel
+is already at parity.** Measured in situ by instrumenting `gemmRowsP` (the
+encoder's single GEMM entry; scratch, since reverted) on atp-35s, gp=8, pinned
+to the 8 big cores:
+
+- **596 GEMM calls, ALL on the fast packed path** (`SgemmNTPrepackedParallelTo`,
+  0 fallbacks). batch `t=438` for all 594 transformer GEMMs (mel 3500 frames →
+  subsample → 438 steps).
+- **1747 GFLOP** (= 2 × 438 steps × ~1.99 B encoder params — sanity-checks).
+- **GEMM wall = 7.06 s → 247.4 GF/s in situ.**
+
+That matches a direct cgo `cblas_sgemm` benchmark of system OpenBLAS on the same
+shapes (**216–247 GF/s**, 8 threads pinned) and Go's own prepacked benchmark
+(**204–247 GF/s**); serial is ~34–38 GF/s for both. **The GEMM kernel is not the
+encoder bottleneck — do not re-attempt kernel work (MR, reblocking, widening).**
+
+**Where the gap actually is.** Clean encodeAudio profile (`zz_encprof2_test.go`,
+`PROF_WAV`, StartCPUProfile *after* Load) = **9.63 s wall**: **GEMM
+(gemmRowsP) = 7.06 s (73%)** at 247 GF/s (parity); **non-GEMM = 2.57 s (27%)**
+(attention, conv/subsample, softmax/exp/SiLU, norms). C encoder = 8.0 s on the
+same 1747 GFLOP; at OpenBLAS ~247 GF/s C's GEMM ≈ 7.07 s, so **C's non-GEMM
+≈ 0.93 s vs Go's 2.57 s (2.76×)** — the entire 1.63 s encoder gap is in non-GEMM
+work. (Even granting C a slower ~218 GF/s GEMM, Go's is parity-or-better; the
+gap is still non-GEMM.)
+
+**Non-GEMM buckets (clean-profile CPU):** attention ~3.2 s (`SgemmNN` scores×V
+2.29 s + QK^T + per-row softmax + 438×438 scores-matrix traffic), exp/SiLU
+~1.8 s, conv/subsample ~1.7 s. The attention GEMMs are **small-K/N**: QK^T =
+`[438,160]@[160,438]` (K=160), scores×V = `[438,438]@[438,160]` (N=160), per
+head × 8 heads × ~46 layers — they run ~78 GF/s, ~3× below the 247 peak.
+
+**Direction: optimize the non-GEMM work (attention first, then exp/SiLU and
+conv/subsample). The GEMM kernel is done.**
+
+**pprof caveat:** caller attribution for `gebpMicroKernel` is broken (asm
+unwinding) — it shows 88.85% flat with *no* caller, and `encodeAudio` /
+`SgemmNTPrepackedParallelTo.func1` show misleadingly low cum. In-situ GEMM
+throughput had to be measured by instrumenting `gemmRowsP`, not read off pprof.
 
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
