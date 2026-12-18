@@ -455,7 +455,11 @@ func gemmRows(out, x, w []float32, batch, rows, cols int) {
 // to preserve gemmRows' overwrite semantics. Any rejection falls back to
 // gemmRows, which overwrites every element.
 func gemmRowsP(out, x, w, p []float32, batch, rows, cols int) {
-	if len(p) > 0 && batch >= 64 && rows >= 256 && cols >= 256 && simd.HasSgemmAsm {
+	// batch >= 16 (not 64): a short trailing audio segment can have t < 64
+	// steps; at batch >= 16 those GEMMs still reach the parallel packed kernel
+	// (which partitions N and is bit-exact at any m) instead of falling off to
+	// the ~3x slower blocked-FMA path. Smaller batches stay on gemmRows.
+	if len(p) > 0 && batch >= 16 && rows >= 256 && cols >= 256 && simd.HasSgemmAsm {
 		out = out[:batch*rows]
 		clear(out)
 		if simd.SgemmNTPrepackedParallelTo(out, x[:batch*cols], w, p, batch, rows, cols, 1, cols, cols, rows) {

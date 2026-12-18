@@ -740,6 +740,41 @@ kernel; parallelizing needs a row-range kernel variant in backends/simd),
 conv2d 123 ms (already parallel). The encoder no longer justifies further work;
 the remaining gap to C is decode + end-to-end overhead.
 
+### Item 7 — small trailing-segment GEMM cliff: batch<64 fell off the packed path (2026-12-18)
+
+After item 6, the CLI encoder_ms on atp-35s was ~9.2 s while a clean single-pass
+encodeAudio was 7.94 s — a ~1.2 s gap that single-segment fixtures did NOT have
+(en_us matched: CLI 2428 ms ≈ mel+encode 2358 ms). A scratch segmentation
+replication (`zz_seg_test.go`) exposed it:
+
+| seg | frames | steps | encode | per-frame |
+|---|---|---|---|---|
+| 1 | 3280 | 410 (packed) | 7.51 s | 2.29 ms |
+| 2 | 220 | **28** (**fallback**) | 1.58 s | **7.2 ms (3.1×)** |
+
+atp-35s (560128 samples) exceeds the 35 s / 560000-sample chunk limit, so
+Transcribe splits it into 32.8 s + 2.2 s. The 2.2 s tail is 28 steps; `gemmRowsP`
+gated the packed parallel kernel at `batch >= 64` AND the kernel itself gated at
+`m < 64`, so all of the tail's GEMMs fell through to `gemmRows` → blocked-FMA
+(~70 GF/s vs the 247 GF/s packed path). C's OpenBLAS has no such cliff — this
+was the entire atp-35s encoder gap.
+
+**Fix (bit-exact):** relaxed both gates to 16 — `gemmRowsP` `batch >= 16` and
+`SgemmNTPrepackedParallelTo` `m < 64` → `m < 16`. The parallel kernel's m floor
+is an efficiency heuristic, not correctness: it partitions complete 16-column
+N-panels across workers, each calling the serial prepacked kernel, so the
+per-element k accumulation order is unchanged (Cohere GEMM dims 1024/1280/3840
+are all multiples of 16, so there is no tail computed by a different kernel).
+The existing work-throttle (`work>>23 < workers`) still serialises jobs too
+small to amortise the spawn, and `workers < 2` → serial.
+
+**Result:** seg=2 encode 1.58 s → 0.75 s (2.1×, at load 3.5); CLI encoder_ms
+9.24 s → ~8.6 s under rising load (~8.1 s idle vs C's 8.0 s). atp-35s transcript
+bit-identical to before and matching C. Parity 8/8 + TestDecoderSequences 35/35
++ kernel `TestSgemmNTPrepackedParallelParity` + who `TestSmokeGraphs` all pass.
+The kernel change is bit-exact for who/nemo too (the other
+`SgemmNTPrepackedParallelTo` callers); who's smoke test passes.
+
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
 The gp=12 decode collapse (1594 ms vs 652 ms at gp=8) is a big.LITTLE

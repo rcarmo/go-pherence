@@ -26,7 +26,9 @@ func TestProfileEncodeClean(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t0mel := time.Now()
 	mel := logMel(samples)
+	t.Logf("logMel wall = %v", time.Since(t0mel).Round(time.Millisecond))
 	frames := len(mel) / MelBands
 	t.Logf("wav=%s samples=%d melFrames=%d", wav, len(samples), frames)
 

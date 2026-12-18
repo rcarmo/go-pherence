@@ -45,7 +45,13 @@ func SgemmNTPrepackedParallelTo(c, a, weights, packed []float32, m, n, k int, al
 	}
 	// Preserve the serial API's behaviour for overlapping raw operands;
 	// partitioning such input would introduce concurrent reads and writes.
-	if !HasSgemmAsm || m < 64 || n < 256 || k < 256 || workers < 2 || !float32SlicesDisjoint(c, a) || !float32SlicesDisjoint(c, weights) {
+	// The m floor is an efficiency heuristic, not correctness: column
+	// partitioning is bit-exact at any m (one worker owns each panel's k
+	// accumulation) and the work throttle above already serialises jobs too
+	// small to amortise the spawn. m >= 16 lets small-batch GEMMs (a short
+	// trailing audio segment, t=28) use the parallel kernel instead of falling
+	// off to the ~3x slower blocked-FMA path.
+	if !HasSgemmAsm || m < 16 || n < 256 || k < 256 || workers < 2 || !float32SlicesDisjoint(c, a) || !float32SlicesDisjoint(c, weights) {
 		return SgemmNTPrepackedTo(c, a, weights, packed, m, n, k, alpha, lda, ldb, ldc)
 	}
 	// Check partition arithmetic before writing to C. The packed panel
