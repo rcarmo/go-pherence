@@ -16,6 +16,26 @@ const maxWhoWorkers = 8
 // goroutine spawn overhead stays below the compute it saves on small convs.
 const whoConvMinChan = 16
 
+// MatMul (NN) routing thresholds. The graph's attention matmuls are batched
+// (nb = heads) and mostly activation x activation, so they run the naive 1x16
+// SgemmNN kernel unless a shape justifies a better path. These gates pick that
+// path; all of them preserve bit-identical results (the blocked kernel and the
+// column-parallel kernel both keep the same per-element accumulation order).
+const (
+	// whoBlockMinMK: M*K product below which packing B into [k,16] GEBP panels
+	// is not amortized by the M/4 row blocks that reuse them. Measured on the
+	// who shapes: blocked wins >=2x at M*K>=8192 and loses slightly below it.
+	whoBlockMinMK = 8192
+	// whoColParMinCols / whoColParMinWork: a single-batch matmul with a very
+	// wide N (mask/queries heads) scales best by splitting columns across
+	// workers; below this it is too small to pay for goroutines.
+	whoColParMinCols = 1024
+	whoColParMinWork = 8 << 20
+	// whoBatchParMinWork: total batched work (nb*M*N*K) below which spawning one
+	// goroutine per batch element costs more than it saves.
+	whoBatchParMinWork = 4 << 20
+)
+
 // parallelChunks splits [0,n) into up to maxWhoWorkers contiguous ranges and
 // runs fn(lo,hi) on each through a goroutine, waiting for all to finish. It is
 // for passes whose output elements are independent: each fn(lo,hi) computes its

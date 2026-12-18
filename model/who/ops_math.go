@@ -3,6 +3,7 @@ package who
 import (
 	"fmt"
 	"math"
+	"sync"
 
 	simd "github.com/rcarmo/go-pherence/backends/simd/runtime"
 )
@@ -145,7 +146,10 @@ func (ex *executor) opMatMulNT(n *nodeSpec) error {
 
 // opMatMul computes the standard ONNX MatMul: A[..., M, K] @ B[..., K, N].
 // Operands are stored untransposed (the graph transposes explicitly), so this
-// is a batched NN matmul routed through simd.MatMul per batch element.
+// is a batched NN matmul. Each batch element's GEMM is routed to the fastest
+// kernel for its shape (blocked GEBP / column-parallel / naive), and the batch
+// loop itself parallelizes across heads when the work justifies it. All paths
+// are bit-identical to the naive kernel.
 func (ex *executor) opMatMul(n *nodeSpec) error {
 	a, err := ex.inAt(n, 0)
 	if err != nil {
@@ -187,13 +191,72 @@ func (ex *executor) opMatMul(n *nodeSpec) error {
 	bBatchStrides := bStrides[:len(bBatch)]
 	coord := make([]int, rankCoord)
 	strides := stridesOf(batchShape)
+	aOffs := make([]int, nb)
+	bOffs := make([]int, nb)
 	for flat := 0; flat < nb; flat++ {
 		decompose(flat, batchShape, strides, coord)
-		aOff := batchOffset(coord, rankCoord, aBatch, aBatchStrides)
-		bOff := batchOffset(coord, rankCoord, bBatch, bBatchStrides)
+		aOffs[flat] = batchOffset(coord, rankCoord, aBatch, aBatchStrides)
+		bOffs[flat] = batchOffset(coord, rankCoord, bBatch, bBatchStrides)
+	}
+
+	// Pick the fastest kernel for each batch element's GEMM. Every path keeps the
+	// same per-element ascending-k accumulation order, so the result is
+	// bit-identical to the naive simd.MatMul no matter which one runs:
+	//   - blocked: 4x16 register-tiled GEBP (arm64), for shapes whose M*K is
+	//     large enough that packing B into [k,16] panels amortizes (~2-3.4x);
+	//   - column-parallel: a single batch element with a very wide N split across
+	//     workers (mask/queries heads, up to ~5.5x);
+	//   - naive simd.MatMul otherwise (small shapes stay serial, cheapest).
+	useBlocked := N >= 16 && M*K >= whoBlockMinMK
+	colPar := nb == 1 && N >= whoColParMinCols && M*N*K >= whoColParMinWork
+	var scratch []float32
+	if useBlocked && !colPar {
+		scratch = make([]float32, nb*K*16)
+	}
+	gemmElem := func(flat int) error {
 		dst := out[flat*M*N : (flat+1)*M*N]
-		if !simd.MatMul(dst, a.f32[aOff:aOff+M*K], b.f32[bOff:bOff+K*N], M, N, K, false, false) {
+		aa := a.f32[aOffs[flat] : aOffs[flat]+M*K]
+		bb := b.f32[bOffs[flat] : bOffs[flat]+K*N]
+		if colPar {
+			if simd.SgemmNNParallelTo(dst, aa, bb, M, N, K, 1, K, N, N) {
+				return nil
+			}
+		} else if useBlocked {
+			if simd.SgemmNNBlockedTo(dst, aa, bb, scratch[flat*K*16:(flat+1)*K*16], M, N, K, K, N, N) {
+				return nil
+			}
+		}
+		if !simd.MatMul(dst, aa, bb, M, N, K, false, false) {
 			return fmt.Errorf("who: MatMul %q element gemm failed (M=%d N=%d K=%d)", n.Name, M, N, K)
+		}
+		return nil
+	}
+
+	// Batch elements write disjoint output slices and share no operands, so the
+	// batch loop parallelizes bit-identically; gate on total work so small heads
+	// (50x50 decoder self-attn) stay serial and avoid goroutine overhead.
+	if nb >= 2 && nb*M*N*K >= whoBatchParMinWork {
+		var mu sync.Mutex
+		var firstErr error
+		parallelChunks(nb, 1, func(lo, hi int) {
+			for flat := lo; flat < hi; flat++ {
+				if err := gemmElem(flat); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				}
+			}
+		})
+		if firstErr != nil {
+			return firstErr
+		}
+	} else {
+		for flat := 0; flat < nb; flat++ {
+			if err := gemmElem(flat); err != nil {
+				return err
+			}
 		}
 	}
 	ex.set(n, f32Value(outShape, out))

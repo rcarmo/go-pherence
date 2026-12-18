@@ -1487,3 +1487,53 @@ IDENTICAL vs the serial build; full `go test ./model/who/` suite green.
 - Graph-level (wave) parallelization was considered and set aside: it would help
   only the queries graph (~17%) and require refactoring the `ex.vals` map to
   slots; the encoder's avg width 1.24 leaves it ~1.1–1.2× at best.
+
+### NN matmul: blocked GEBP kernel + batch/column routing (2026-12-18) — encoder 1.10×, bit-identical
+
+**SIMD-assembly review** (user: "review each of those in SIMD assembly") traced all
+71 `MatMul` (NN) nodes per `Diarize` (3.24 GFLOP). Every one runs `opMatMul` → a
+serial batch loop → `simd.MatMul(false,false)` → `SgemmNNTo` → the **naive
+`SgemmNN`** kernel (`sgemm_arm64.s`): a **1-row × 16-col** outer-product GEMV whose
+k-step is `FMOVS`+`FMULS`+`VDUP` (scalar broadcast) then `VLD1` + 4×`VFMLA` —
+broadcast-bound, **no register blocking**, B re-streamed per row of A. Single-core:
+**12–22 GF/s** (~43% of peak). The properly blocked **4×16 GEBP kernel**
+(`gebpMicroKernel`, LD1R k-loop) runs ~31 GF/s/core but is wired **only** into the
+NT prepacked path: on arm64 `hasPackedNN=false` (`sgemm_nn_packed_other.go`,
+`//go:build !amd64`), so `SgemmNNPackedOverwriteTo` (the packed NN path omnivoice /
+pockettts use) **falls back to naive on arm64**. The fast kernel was unreachable
+for NN on this machine.
+
+**Key finding — blocked NN is bit-identical.** Both kernels run a *single ascending-k
+FMA chain* per output element (the naive NN 16-col tile path does not unroll k — one
+`p` per iteration), so swapping in the register-blocked kernel changes **zero bits**.
+Verified: `TestSgemmNNBlockedToBitExact` over 10 shapes (incl. the m<4 / n==16
+fallbacks), and end-to-end `WHO_DUMP_DIR` **5/5 tensors IDENTICAL** vs the stashed
+naive build.
+
+**Shape census + kernel bench** (pinned big cores), naive → blocked GF/s:
+600×600×64 enc-scores 16.6→35.1 (**2.12×**); 600×64×600 enc-attn·V 11.1→37.5
+(**3.39×**); 600×256×64 enc-proj 18.9→26.3 (1.39×); 50×256×256 mask_embed
+8.8→17.2 (1.96×); 50×6000×256 mask-out 12.8→33.3 (**2.60×**); 50×600×64 dec-cross
+14.6→13.9 (**0.95× — slower**: M=50·K=64 → panel packing not amortized).
+
+**Routing (`opMatMul`)** — per shape, all bit-identical:
+- **Blocked** — new *isolated* arm64 export `SgemmNNBlockedTo` (`sgemm_nn_blocked_arm64.go`,
+  reuses `gebpMicroKernel`; the shared `hasPackedNN` gate is deliberately **not**
+  touched so omnivoice/pockettts are unaffected). Used when `N≥16 && M·K≥8192`
+  (the packing-amortization threshold; `!arm64` delegates to `SgemmNNPackedOverwriteTo`).
+- **Column-parallel** — existing `SgemmNNParallelTo` for `nb==1` with very wide N
+  (`N≥1024`, work≥8M): the mask/queries heads, up to 5.5×.
+- **Naive** otherwise (small shapes stay serial).
+- **Batch-loop parallelism** — batch elements are independent (disjoint dst, no shared
+  operands), so `nb≥2` heads run via `parallelChunks` when `nb·M·N·K ≥ 4M`.
+
+**The M-split plan was the wrong lever** (recorded). Item 1 was M-splitting each GEMM,
+but M-split (like column-split) makes every worker re-read the shared B operand →
+sublinear (~46% eff. at 600×600×64) and the column gate (N≥256) can't even touch
+600×64×600. **Batch-split** partitions independent GEMMs → ~94% eff. So batch-split +
+the blocked kernel replaced M-split.
+
+**Result (pinned, 2 interleaved rounds):** encoder **1821 → 1652 ms (1.10×)**,
+queries **442 → 368 ms (1.20×)**, Diarize total **2679 → 2448 ms (1.09×)**.
+Bit-identical (5/5 WHO_DUMP), full who suite green (`TestParity` 2.94 s,
+`TestSmokeGraphs` 23.75 s), CLI re-validated (2 speakers, 6 turns).
