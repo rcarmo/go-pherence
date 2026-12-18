@@ -1352,3 +1352,42 @@ to be reassessed** (driver maturity/conformance, which ops map well to
 Mali-G720/panvk, buffer-layout/usage constraints, and whether the
 bandwidth/dispatch overhead beats the current CPU NEON path) before any
 implementation work.
+
+### GPU offload measured (2026-12-18): the GPU is 48x slower on the encoder — CPU path confirmed
+
+The "reassess" above is now done, with measurements on the CIX P1 (Mali-G720
+MC10, panvk). Two probes, both checking kernel error returns — an unchecked
+Vulkan kernel can "succeed" instantly on an admission failure and yield
+impossible numbers (the first vec-add probe reported 16.2 TB/s until the error
+was surfaced):
+
+- **Memory bandwidth** (`VkVecAddF32`, 3x64 MB = 192 MB working set, the
+  largest single dispatch the device allows — 65535 workgroups x 256 threads):
+  **14.9 GB/s**. The CPU NEON GEMV path streams at **~36 GB/s**. UMA means the
+  GPU has no faster local memory to offload to; zero-copy removes copy stalls,
+  not bandwidth.
+- **Compute** (`VkLinearF32` GEMM, `out = x @ w^T + bias`, on Cohere-encoder
+  shapes): **5.1-5.2 GFLOPS** — identical for the plain kernel and the optimized
+  register-tiled kernel (`NewVkLinearRegTile64F32`), on both 438x1280x3840 and
+  438x3840x1280. The CPU encoder GEMM runs at **247 GF/s** (OpenBLAS-parity,
+  in situ). Internally consistent: a 2x-larger shape (1024x1024x4096, 8.6 GFLOP)
+  overran the 1 s submission-fence budget at exactly the predicted 1.65 s,
+  confirming a real compute rate, not fixed dispatch overhead.
+
+So for the **encoder** (compute-bound, 1747 GFLOP/pass): the GPU would take
+~336 s vs the CPU's ~7.1 s — **48x slower**. For the **decoder**
+(bandwidth-bound GEMV): GPU 14.9 GB/s vs CPU ~36 GB/s — 2.4x slower. Vulkan
+loses on both ends of the pipeline.
+
+Caveats, in fairness: 5.2 GFLOPS is far below any Mali-G720's theoretical FP32
+throughput, so this is almost certainly **panvk driver immaturity** (it prints
+"not a conformant Vulkan implementation, testing use only") rather than a hard
+hardware ceiling — and `backends/vulkan` has no model-dispatch path at all
+(`cmd/audio/omnivoice` documents "Vulkan dispatch not implemented"), no
+`VK_EXT_external_memory_host`, and large GEMMs blow the submission-fence budget.
+Even generously corrected for the driver, a mid-range mobile GPU will not beat
+the CPU's 247 GF/s by a margin that matters, and the stack is not
+production-ready. **Verdict: keep the CPU NEON path. Vulkan is rejected for both
+bandwidth-bound decode and compute-bound encode on this platform.** Revisit only
+if (a) a conformant Vulkan driver appears, (b) model dispatch is implemented,
+and (c) a hand-tuned Mali GEMM shader is shown to beat 247 GF/s.
