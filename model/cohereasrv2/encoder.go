@@ -829,7 +829,12 @@ func attend(dst, q, k, val []float32, rows, keys, dim, kvheads int, headMajor bo
 		}
 	}
 	nWorkers := 1
-	if rows*keys*dim >= 1<<20 && len(scores) >= 8*rows*keys && runtime.GOMAXPROCS(0) > 1 {
+	// The 1<<13 floor lets single-row (decode) attention — whose per-head
+	// work is small enough that the old 1<<20 encoder threshold kept it
+	// serial — spread its 8 independent heads across workers. Each head is
+	// written by exactly one worker with the same kernel sequence, so the
+	// result is bit-identical at any worker count.
+	if rows*keys*dim >= 1<<13 && len(scores) >= 8*rows*keys && runtime.GOMAXPROCS(0) > 1 {
 		nWorkers = min(8, runtime.GOMAXPROCS(0))
 	}
 	if nWorkers <= 1 {

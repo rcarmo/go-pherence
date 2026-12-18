@@ -820,6 +820,41 @@ pinned worker pool (kill per-GEMV spawn/sync) + an attention rows=1 fast path.
 Stacked they should land ~2.8–3.0 s (near C, not clearly under). BF16 (6%)
 combines with those.
 
+### Item 9 — parallelize decode attention heads: BF16 decode now beats C (2026-12-18)
+
+Item 8 left the C gap as "non-GEMM overhead" and predicted a pool + attention
+fast path would land ~2.8–3.0 s. Too conservative. The biggest single lever was
+that **decode attention ran serial**: `attend`'s head-parallel gate
+(`rows*keys*dim >= 1<<20`) was tuned for the encoder and kept every decode call
+(rows=1) on the main goroutine — 8 query heads run back-to-back on one core while
+the other cores idle, between every pair of GEMVs.
+
+**Change** (`encoder.go`): lower the gate to `1<<13` — exactly the theoretical
+break-even (8 heads on ≤4 workers: parallel wins once per-head work exceeds wake
+overhead ÷6 ≈ 3.3 µs ⇒ keys ≥ 64 ⇒ rows·keys·dim ≥ 8192). Cross-attention
+(keys=410) and late self-attention parallelize; early tiny self-attention stays
+serial. Head parallelism is bit-identical at any worker count (one writer per head,
+same kernel sequence) — parity-safe by construction.
+
+Result (atp-35s, 169 tok, gp=4, pinned big cores, interleaved same-session A/B):
+
+| decode | F32 | BF16 | C |
+|---|---|---|---|
+| gate 1<<20 | 3.26 s | 3.08 s | 2.70 s |
+| gate 1<<13 | **2.95 s** | **2.13 s** | 2.70 s |
+
+**BF16 decode beats C by 1.27×.** Parity 8/8, `TestDecoderSequences` pass,
+atp-35s BF16 transcript byte-exact vs C.
+
+Mechanism (pprof BF16): parallel heads collapse the serial main-goroutine
+critical path (`decodeStep` cum 1.17 s → 0.21 s) and the BF16 GEMV kernel's own
+core-time drops 7.35 → 5.81 s (parallelism 261% → 307%) — keeping all cores
+active through the attention phase avoids a serial 1-core burst stall pattern.
+The GEMV side-effect is larger in BF16 than F32 (F32's win is a "normal" ~0.3 s
+attention saving); exact mechanism not fully resolved but consistent across
+loads. The persistent-worker-pool idea is now optional — the attention fix alone
+gets BF16 decode clearly under C.
+
 ### Core pinning: the big.LITTLE fix (2026-12-16, same session)
 
 The gp=12 decode collapse (1594 ms vs 652 ms at gp=8) is a big.LITTLE
