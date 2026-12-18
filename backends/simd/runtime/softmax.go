@@ -52,3 +52,24 @@ func SoftmaxRowsInPlace(x []float32, rows, cols int) bool {
 	}
 	return true
 }
+
+// SoftmaxRowsSIMDInPlace is SoftmaxRowsInPlace with the bounded-error SIMD exp
+// kernel (SoftmaxSIMDInPlace) per row. It is NOT bitwise equivalent to
+// SoftmaxRowsInPlace — callers that require exact math.Exp semantics (golden
+// tests, bit-parity oracles) must keep using SoftmaxRowsInPlace. The scalar
+// fallback only triggers where ExpF32To is unsupported; because the row max was
+// already subtracted and softmax is shift-invariant, falling back to
+// SoftmaxInPlace on the shifted row still yields softmax(original).
+func SoftmaxRowsSIMDInPlace(x []float32, rows, cols int) bool {
+	total, ok := checked.MulInt(rows, cols)
+	if rows <= 0 || cols <= 0 || !ok || len(x) < total {
+		return false
+	}
+	for r := 0; r < rows; r++ {
+		row := x[r*cols : (r+1)*cols]
+		if !SoftmaxSIMDInPlace(row) && !SoftmaxInPlace(row) {
+			return false
+		}
+	}
+	return true
+}

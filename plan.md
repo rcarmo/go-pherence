@@ -1391,3 +1391,58 @@ production-ready. **Verdict: keep the CPU NEON path. Vulkan is rejected for both
 bandwidth-bound decode and compute-bound encode on this platform.** Revisit only
 if (a) a conformant Vulkan driver appears, (b) model dispatch is implemented,
 and (c) a hand-tuned Mali GEMM shader is shown to beat 247 GF/s.
+
+## Who (EEND speaker diarization) — CPU optimization (2026-12-18)
+
+`model/who` is a sequential graph interpreter (value/tensor executor) running the
+converted `encoder_6000` + `queries_6000` graphs over 16 kHz mono. Profiled on
+`/tmp/long30.wav` (30 s, padded to the fixed 6000-frame window — the fixed shapes
+and the Node SDK oracle both require it, so there is no window reduction):
+
+- Stage split: **encoder graph ~2980 ms (84%)**, queries ~630 ms, mel+pad ~190 ms.
+- Hot ops: GEMM (`gebpMicroKernel`) ~28%, elementwise binary (Add/Mul/Div/Sub,
+  **73.4M elements**) split between a same-shape SIMD path and a slower broadcast
+  path, Transpose ~11%, `SgemmNN` (the serial `opMatMul` batch loop) ~10%.
+
+Two **output-preserving** optimizations landed. Clean interleaved A/B (same
+load): **encoder 2881 → 2562 ms (−11%), Diarize total 3674 → 3379 ms (−8%)**.
+
+1. **`opTranspose` fast paths** (`model/who/ops_tensor.go`). Every frequent
+   transpose is a *single-axis swap* — rank-3 `[1,600,256]↔[1,256,600]` and
+   rank-4 attention `[1,600,4,64]↔[1,4,600,64]`. Added (a) a block-copy path for
+   a swapped pair with a contiguous inner tail (whole runs `memcpy` across),
+   (b) a batched matrix-transpose nested loop for the trailing-two-axis swap,
+   and (c) the old per-element `decompose`+closure as the general fallback. This
+   replaces ~27 ns/element coordinate math with run copies. **Bit-identical** —
+   raw f32 dumps (mel_padded / memory / frames / presence / masks) diff IDENTICAL
+   before vs after. Transpose cum **2.60 s → 0.79 s**.
+2. **SIMD softmax for Who** (`backends/simd/runtime/softmax.go`,
+   `model/who/ops_math.go`). `opSoftmax` went through `SoftmaxLastAxisTo →
+   SoftmaxRowsInPlace → SoftmaxInPlace`, whose per-element `math.Exp` burned
+   0.90 s of scalar `archExp`. Added `SoftmaxRowsSIMDInPlace` (per-row
+   `SoftmaxSIMDInPlace` on the bounded-error `ExpF32To` kernel, with the scalar
+   kernel as fallback) and routed **only Who** through it — `SoftmaxRowsInPlace`
+   is shared with bert/laya/modernbert and stays on the exact path. Softmax
+   **~1.58 s → 0.70 s**; scalar `archExp` eliminated. The fallback is parity-safe
+   because the row max is subtracted before the kernel and softmax is
+   shift-invariant, so falling back on the shifted row still yields
+   softmax(original).
+
+**Parity.** Who's oracle is the desert-ant Node SDK (turn timings, ~0.02–0.20 s
+tolerance), not bit-parity. Transpose is bit-identical; the softmax change is
+**turn-identical** (0.0000 s delta vs the transpose-only build, 0 speaker
+mismatches). Long turns align with the SDK within 0.02–0.20 s; the 16-vs-18
+turn-*count* gap on long30.wav is a **pre-existing** sub-tolerance short-turn
+merge/split artifact (present before these changes, which do not touch the turn
+logic) — not regressed here.
+
+**Not done / remaining.** GEMM is now ~40% (`gebpMicroKernel` asm + `SgemmNN`);
+gebp reblocking / MR=6 stay flagged dead ends. The broadcast elementwise path is
+function-pointer + `broadcastF32`-materialization bound; specializing it is a
+tangled `opBinary`/`elementwiseBinary`/`elementwiseBinaryF32` refactor (which
+also serves i64/bool) for only ~2-3%. `opMatMul` runs a serial batch loop
+(nb=1–4). The graph executes at only ~126% parallelism, so **op/graph-level
+parallelization is the remaining big lever** but is complex and contention-
+sensitive; left as follow-up. A gated stage-timing/pprof harness lives in
+`model/who/zz_prof_test.go` (`WHO_NATIVE_DIR` + `WHO_WAV`, optional `WHO_REPS` /
+`WHO_CPUPROF`).

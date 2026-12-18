@@ -277,7 +277,12 @@ func (ex *executor) opSoftmax(n *nodeSpec) error {
 	cols := x.shape[len(x.shape)-1]
 	rows := x.numel() / cols
 	out := make([]float32, len(x.f32))
-	if !simd.SoftmaxLastAxisTo(out, x.f32, rows, cols) {
+	copy(out, x.f32)
+	// SIMD exp kernel per row: the scalar SoftmaxLastAxisTo path spends most of
+	// its time in math.Exp. Not bitwise identical, but Who's oracle is the Node
+	// SDK (turn timings, ~0.1 s tolerance), not bit-parity; parity is re-checked
+	// against the SDK after this change.
+	if !simd.SoftmaxRowsSIMDInPlace(out, rows, cols) {
 		return fmt.Errorf("who: Softmax %q kernel failed (rows=%d cols=%d)", n.Name, rows, cols)
 	}
 	ex.set(n, f32Value(x.shape, out))

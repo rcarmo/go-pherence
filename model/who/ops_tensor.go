@@ -152,6 +152,34 @@ func (ex *executor) opCast(n *nodeSpec) error {
 }
 
 // opTranspose permutes axes according to the "perm" attribute.
+// singleAxisSwap reports whether perm is the identity except for swapping
+// positions i and j (i<j), returning them. This is the permutation shape of
+// attention head rearrangements and [B,T,D]<->[B,D,T] transposes, which
+// dominate the Who graphs; it unlocks the block-copy transpose fast path.
+func singleAxisSwap(perm []int) (int, int, bool) {
+	r := len(perm)
+	i, j := -1, -1
+	for k := 0; k < r; k++ {
+		if perm[k] == k {
+			continue
+		}
+		if i < 0 {
+			i = k
+		} else if j < 0 {
+			j = k
+		} else {
+			return 0, 0, false
+		}
+	}
+	if i < 0 || j < 0 {
+		return 0, 0, false
+	}
+	if perm[i] != j || perm[j] != i {
+		return 0, 0, false
+	}
+	return i, j, true
+}
+
 func (ex *executor) opTranspose(n *nodeSpec) error {
 	v, err := ex.inAt(n, 0)
 	if err != nil {
@@ -193,6 +221,68 @@ func (ex *executor) opTranspose(n *nodeSpec) error {
 	switch v.kind {
 	case 0:
 		out := make([]float32, total)
+		r := len(perm)
+		// Fast path: a permutation that swaps exactly two axes. When the swapped
+		// pair has a contiguous inner tail (sj < r-1), that tail is a run of
+		// contiguous floats in both layouts, so whole runs memcpy across instead
+		// of computing coordinates per element. Bit-identical to the general path.
+		if si, sj, ok := singleAxisSwap(perm); ok {
+			if sj < r-1 {
+				run := 1
+				for k := sj + 1; k < r; k++ {
+					run *= v.shape[k]
+				}
+				numRuns := total / run
+				coord := make([]int, sj+1)
+				for m := 0; m < numRuns; m++ {
+					if m > 0 {
+						d := sj
+						for d >= 0 {
+							coord[d]++
+							if coord[d] < outShape[d] {
+								break
+							}
+							coord[d] = 0
+							d--
+						}
+					}
+					inOff := 0
+					for k := 0; k <= sj; k++ {
+						ck := coord[k]
+						if k == si {
+							ck = coord[sj]
+						} else if k == sj {
+							ck = coord[si]
+						}
+						inOff += ck * inStrides[k]
+					}
+					copy(out[m*run:(m+1)*run], v.f32[inOff:inOff+run])
+				}
+				ex.set(n, f32Value(outShape, out))
+				return nil
+			}
+			// sj == r-1: the last axis is swapped. When it is the trailing two
+			// axes (si == r-2) this is a batched matrix transpose; the inner loop
+			// reads contiguously and writes with a fixed stride.
+			if si == r-2 && r >= 2 {
+				xDim := v.shape[si]
+				yDim := v.shape[sj]
+				plane := xDim * yDim
+				batch := total / plane
+				for b := 0; b < batch; b++ {
+					inBase := b * plane
+					for x := 0; x < xDim; x++ {
+						inRow := inBase + x*yDim
+						outRow := b*plane + x
+						for y := 0; y < yDim; y++ {
+							out[outRow+y*xDim] = v.f32[inRow+y]
+						}
+					}
+				}
+				ex.set(n, f32Value(outShape, out))
+				return nil
+			}
+		}
 		coord := make([]int, len(outShape))
 		for flat := 0; flat < total; flat++ {
 			decompose(flat, outShape, outStrides, coord)
