@@ -4,6 +4,7 @@ Native transcription, diarisation and media input have separate contracts. The c
 
 * [Optional go-264 media backend](go264-media.md)
 * [Native MOSS-Transcribe-Diarize support](moss-transcribe-diarize.md)
+* [Native Cohere Transcribe 2.0 + who diarization](cohere-transcribe-diarize.md)
 * [Parakeet ASR roadmap](parakeet-asr-roadmap.md)
 * [Nemotron ASR roadmap](nemotron-asr-roadmap.md)
 * [Chatterbox TTS roadmap](chatterbox-tts-roadmap.md)

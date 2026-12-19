@@ -46,10 +46,11 @@ go run ./cmd/llm/llmserver -model checkpoints/qwen3-0.6b -gpu -listen :8080
 
 For library use, `github.com/rcarmo/go-pherence/loader/audio/media` exports `media.NewGo264(media.Go264Config{})`: a pure-Go `media.Adapter` for PCM WAV and the documented progressive AAC-LC MP4/M4A subset. It emits canonical 16 kHz mono S16 WAV and works with `media.OpenCanonicalPCM`, without FFmpeg, model weights, cgo or special build tags. See [import example and format limits](docs/speech/go264-media.md). The MIT provider `github.com/rcarmo/go-264/audio` can also be imported directly. Existing CLI and speech-job defaults still use FFmpeg; the pure-Go adapter is selected explicitly.
 
-There are two native speech paths:
+There are three native speech paths:
 
 * `cmd/audio/diarize-vtt` runs Whisper transcription or translation and can produce resumable WebVTT with optional speaker labels. It accepts ordinary media through ffmpeg.
 * `cmd/audio/moss-transcribe` runs the pinned MOSS-Transcribe-Diarize graph end to end, including recording-local speaker labels and timestamps. Its verified RTX 3060 path is 2.18x faster than the final forced-CPU path on the JFK fixture.
+* `cmd/audio/diarize-transcribe` runs the who EEND diarization model and Cohere Transcribe 2.0 (2B) ASR end to end in pure Go, producing speaker-labelled WebVTT/JSON from arbitrary-length audio. It reaches RTF ≈ 0.72 on CPU with a ~2.0 GB active-RAM footprint, and the ASR reproduces antirez's C reference byte-exactly.
 
 ```bash
 # Translate Spanish audio to English WebVTT
@@ -67,14 +68,14 @@ bin/moss-transcribe \
   -output meeting.srt
 ```
 
-See [Whisper and translated VTT](docs/speech/whisper-diarize-vtt.md) and [MOSS transcription and diarisation](docs/speech/moss-transcribe-diarize.md) for model assets, limits and parity gates.
+See [Whisper and translated VTT](docs/speech/whisper-diarize-vtt.md), [MOSS transcription and diarisation](docs/speech/moss-transcribe-diarize.md) and [Cohere ASR + who diarisation](docs/speech/cohere-transcribe-diarize.md) for model assets, limits and parity gates.
 
 ## What runs today
 
 The compact support matrix is in [Supported models](docs/models/supported-models.md). In practical terms:
 
 * LLaMA, Qwen and Gemma-family decoders cover dense and MoE checkpoints in MLX, GPTQ, BF16/F16/F32 and selected GGUF layouts.
-* BERT/GTE encoders, Whisper and MOSS have native inference paths.
+* BERT/GTE encoders, Whisper, MOSS and Cohere Transcribe 2.0 + who speaker diarization have native inference paths.
 * [Jevlike](model/jevlike/README.md) provides tiny/frozen choice scoring, training, evaluation and reusable visual/action adapters. Game environments, recordings and demo orchestration are outside the port.
 * [GLiNER 2.5](model/gliner2/README.md) runs native entity, classification, relation, record and mixed-schema inference against the published checkpoint. Its guide distinguishes the supported API from broader upstream compatibility.
 * DiffusionGemma and Ideogram 4 have runnable native slices with explicit model-specific limits.

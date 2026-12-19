@@ -47,6 +47,35 @@ make moss-transcribe-parity \
 See [moss-transcribe-diarize.md](../speech/moss-transcribe-diarize.md) for pinned revisions, the native graph contract, exact JFK transcript parity, internal numerical tolerances, and measured CPU/SIMD and RTX 3060 performance.
 
 
+## `diarize-transcribe` — native Cohere ASR + who speaker diarization
+
+`cmd/audio/diarize-transcribe` runs the full speaker-diarized transcription pipeline in pure Go: the who EEND-M2F model labels the speakers, Cohere Transcribe 2.0 (2B) transcribes, and the two are merged into timestamped, speaker-labelled WebVTT and JSON. It accepts arbitrary-length audio (PCM WAV directly; MP3/M4A/MP4/MOV/FLAC/OGG/OPUS through ffmpeg).
+
+```bash
+make diarize-transcribe 2>/dev/null || go build -o bin/diarize-transcribe ./cmd/audio/diarize-transcribe
+bin/diarize-transcribe \
+  -model  /path/to/cohere-transcribe-2.0 \
+  -who    /path/to/who-native \
+  -audio  meeting.m4a \
+  -out    meeting
+```
+
+This writes `meeting.vtt` and `meeting.json`. Flags: `-model` (Cohere checkpoint dir), `-who` (converted who graph dir), `-audio` (input), `-out` (output base path), `-language` (ASR language hint), `-silent`, and `-bf16-decode` (the default).
+
+For ASR-only without diarization, use `cmd/audio/cohere-transcribe`:
+
+```bash
+go run ./cmd/audio/cohere-transcribe \
+  -model-dir /path/to/cohere-transcribe-2.0 \
+  -audio     meeting.wav \
+  -timestamps -json
+```
+
+Flags include `-model-dir`, `-audio`, `-language`, `-timestamps`, `-json`, `-segment-sec` (1–35, default 35), `-search-sec` (0–35, default 5), `-bf16-decode`, `-list-languages` and `-capabilities`.
+
+The ASR reproduces antirez's C reference byte-exactly and who is validated turn-by-turn against the desert-ant Node SDK. See [cohere-transcribe-diarize.md](../speech/cohere-transcribe-diarize.md) for pinned revisions, the native graph contract, parity gates, and measured performance and memory (~2.0 GB active RAM).
+
+
 ## `whisper` — standalone turbo STT/translation
 
 `cmd/audio/whisper` is the simpler single-command Whisper entry point. It defaults to local `openai/whisper-large-v3-turbo` weights and accepts WAV directly or other audio formats through `ffmpeg`.
