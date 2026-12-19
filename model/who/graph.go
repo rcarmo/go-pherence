@@ -49,7 +49,41 @@ func (g *graphSpec) Run(inputs map[string]*value) (map[string]*value, error) {
 		return nil, err
 	}
 	trace := os.Getenv("WHO_TRACE") != ""
-	for _, idx := range order {
+	// Liveness eviction: free each intermediate as soon as its last consumer has
+	// run, so peak memory tracks the live set instead of every tensor the graph
+	// ever produces (queries_30000 produces 600+). Weights (g.tensors) and
+	// caller-supplied inputs are not node outputs and are never evicted; graph
+	// outputs are kept. WHO_TRACE_DUMP inspects every value after the run, so it
+	// disables eviction.
+	evict := os.Getenv("WHO_TRACE_DUMP") == ""
+	var lastUse, prodPos map[string]int
+	var outputSet map[string]bool
+	if evict {
+		prodPos = make(map[string]int, len(g.Nodes))
+		lastUse = make(map[string]int, len(g.Nodes))
+		outputSet = make(map[string]bool, len(g.Outputs))
+		for _, o := range g.Outputs {
+			outputSet[o.Name] = true
+		}
+		for pos, idx := range order {
+			n := &g.Nodes[idx]
+			for _, o := range n.Outputs {
+				prodPos[o] = pos
+			}
+			for _, in := range n.Inputs {
+				if in == "" {
+					continue
+				}
+				if _, isInit := g.tensors[in]; isInit {
+					continue
+				}
+				if pos > lastUse[in] {
+					lastUse[in] = pos
+				}
+			}
+		}
+	}
+	for pos, idx := range order {
 		n := &g.Nodes[idx]
 		if err := ex.execNode(n); err != nil {
 			return nil, err
@@ -75,6 +109,25 @@ func (g *graphSpec) Run(inputs map[string]*value) (map[string]*value, error) {
 				}
 			}
 			fmt.Printf("TRACE %s %s -> %s\n", n.Op, n.Name, shapes)
+		}
+		if evict {
+			for _, in := range n.Inputs {
+				if in == "" {
+					continue
+				}
+				if _, isInit := g.tensors[in]; isInit {
+					continue
+				}
+				if outputSet[in] {
+					continue
+				}
+				if _, produced := prodPos[in]; !produced {
+					continue
+				}
+				if lastUse[in] == pos {
+					delete(ex.vals, in)
+				}
+			}
 		}
 	}
 	// Optional: dump every f32 value for offline comparison against a
