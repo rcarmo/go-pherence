@@ -48,22 +48,49 @@ measurements include dispatch and buffer round-trip cost, which is exactly what
 an inference offload would pay unless weights are made persistently resident on
 the GPU.
 
+## Shared-arena zero-copy check
+
+The objection was that the first benchmark used per-op host round trips. We
+then ran a genuinely zero-copy projection: one `NewVkSharedTensorArena` held X,
+W, bias and output; CPU writes happened once via `WithCPUWrite`; repeated
+`VkLinearF32.Forward` and `VkF32Plan.Run` dispatched directly against arena
+byte ranges with no Upload/Download in the timed loop. Shape was M=1,
+K=N=4096 (64 MiB of resident weights). This is now an opt-in permanent
+benchmark,
+`BenchmarkVulkanSharedArenaLinearF32` in
+`backends/vulkan/vulkan_shared_arena_bench_test.go`. A one-time CPU reference
+check gave max absolute drift 0.0135 for F32 reduction order; the synthetic
+sanity bound was 0.05, not a model acceptance threshold.
+
+| Variant | Median ns/op | Effective MB/s |
+|---|---:|---:|
+| Direct tile16 | 107,088,375 | 626 |
+| Plan tile16 | 108,234,264 | 599 |
+| Direct tile32 | 119,344,371 | 562 |
+| Plan tile32 | 117,814,812 | 566 |
+| Direct tile64 | 413,807,473 | 155 |
+| CPU `GemvRowsParallel` | 3,286,753 | ~20,000 |
+
+Zero-copy works: descriptors bind offsets inside one shared allocation and no
+tensor is copied per dispatch. It does not help here. The kernel reads 64 MiB of
+weights per decode at roughly 0.6 GB/s, while CPU SIMD sustains about 20 GB/s;
+persistent `VkF32Plan` descriptors do not change that. The 32×32 and 64×64
+experimental tiles are slower still.
+
 ## Decision
 
 Keep the panvk memory fix as a compatibility/correctness capability: it lets
 `NewVkSharedTensorArena` and `TestVulkanNativeCPUAccessLinear` work on this
 host. Do **not** enable Vulkan for inference by default and do **not** add a new
-CLI/runtime env gate claiming acceleration. The current driver path is slower
-than CPU SIMD at both tiny and large shapes, is non-conformant, and has no
-`HOST_CACHED` memory type.
+CLI/runtime env gate claiming acceleration. Both per-op round trips and fully
+resident zero-copy arenas are slower than CPU SIMD here; the driver is
+non-conformant and has no `HOST_CACHED` memory type.
 
 Revisit only if one of these changes:
 - a conformant vendor driver exposes cached host memory and lower dispatch cost;
-- a model path keeps weights/activations resident in Vulkan buffers across
-  tokens, eliminating per-op host round trips;
+- a quantised or fused Vulkan kernel reads materially less than 64 MiB per token;
 - a panthor compute shim with explicit cache/coherency control beats SIMD on a
   released model fixture with unchanged numerical acceptance.
 
-No source changes or durable artefacts were created by this probe beyond this
-conclusion; the temporary benchmark, raw sample logs and any scratch outputs
-were deleted.
+The durable artefact is the opt-in benchmark above plus this conclusion; raw
+sample logs and the earlier temporary benchmark were deleted.
