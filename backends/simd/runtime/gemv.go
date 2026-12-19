@@ -278,7 +278,9 @@ func GemvRowsBF16Parallel(out []float32, x []float32, w []uint16, rows, cols int
 	if nWorkers < 1 {
 		nWorkers = 1
 	}
-	if bf16Gemv8Fast && cols%8 == 0 {
+	// bf16Gemv8Fast is the build-time arm64 availability; HasVecAsm is the
+	// runtime ASIMD gate and must also hold before entering assembly.
+	if bf16Gemv8Fast && HasVecAsm && cols%8 == 0 {
 		// Fast path: 8-row NEON kernel on even/odd-deinterleaved F32
 		// activations. Weights stream as native BF16 (half the bytes of the
 		// F32 path); accumulation order differs from GemvRowsBF16, so results

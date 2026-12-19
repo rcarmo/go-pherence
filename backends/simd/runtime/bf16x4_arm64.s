@@ -6,7 +6,7 @@
 // the scalar reference's ascending-column fused F32 accumulation order. This avoids
 // horizontal reductions and reads each activation once for four output rows.
 // func bf16DotF32x4Arm64Asm(w []uint16, x []float32, cols int) (float32, float32, float32, float32)
-TEXT ·bf16DotF32x4Arm64Asm(SB), NOSPLIT, $0-104
+TEXT ·bf16DotF32x4Arm64Asm(SB), NOSPLIT, $0-72
     MOVD w_base+0(FP), R0
     MOVD x_base+24(FP), R1
     MOVD cols+48(FP), R2
@@ -47,8 +47,8 @@ loop:
     SUB $1, R2, R2
     B loop
 done:
-    FMOVS F0, ret0+56(FP)
-    FMOVS F1, ret1+60(FP)
-    FMOVS F2, ret2+64(FP)
-    FMOVS F3, ret3+68(FP)
+    FMOVS F0, dot0+56(FP)
+    FMOVS F1, dot1+60(FP)
+    FMOVS F2, dot2+64(FP)
+    FMOVS F3, dot3+68(FP)
     RET

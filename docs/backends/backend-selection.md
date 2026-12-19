@@ -11,7 +11,7 @@ Backend selection is intentionally conservative: model execution should prefer t
 3. **CPU SIMD runtime** — AVX2/FMA on amd64 and NEON on arm64 where implemented, with runtime capability gates.
 4. **Go scalar/reference kernels** — universal fallback and correctness oracle for parity tests.
 
-The current model forward path still treats Vulkan as explicit/experimental rather than an automatic replacement for CPU fallback. Vulkan wrappers are usable for their covered primitives, but callers should keep CPU fallback logic until full model-level Vulkan placement is introduced. For the measured CIX P1 / Mali-G720 results and a per-kernel calibration proposal for faster devices, see [Vulkan auxiliary-compute offload inventory](../validation/vulkan-aux-compute-offload-20261220.md).
+The current model forward path still treats Vulkan as explicit/experimental rather than an automatic replacement for CPU fallback. Vulkan wrappers are usable for their covered primitives, but callers should keep CPU fallback logic until full model-level Vulkan placement is introduced. For the measured CIX P1 / Mali-G720 results and a per-kernel calibration proposal for faster devices, see [Vulkan auxiliary-compute offload inventory](../validation/vulkan-aux-compute-offload-20261220.md). For the arm64 assembly/CPU-gate audit, see [ARM64 assembly acceleration and CPU-gate audit](../validation/arm64-asm-cpu-gate-audit-20261220.md).
 
 ## Backend gates
 

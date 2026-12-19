@@ -3,6 +3,7 @@ package simd
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"testing"
 
 	"github.com/rcarmo/go-pherence/half"
@@ -90,6 +91,28 @@ func TestGemvBF16EightRowFallbackAndReject(t *testing.T) {
 	}
 	if GemvRowsBF16(out[:8], x, w, 9, 17) || GemvRowsBF16(out, x[:16], w, 9, 17) || GemvRowsBF16(out, x, w[:152], 9, 17) || GemvRowsBF16(out, x, w, 0, 17) || GemvRowsBF16(out, x, w, 9, int(^uint(0)>>1)) {
 		t.Fatal("malformed/overflow shape accepted")
+	}
+}
+
+func TestGemvBF16EightRowParallelHonorsVecGate(t *testing.T) {
+	oldVec, oldProcs := HasVecAsm, runtime.GOMAXPROCS(2)
+	defer func() { HasVecAsm, _ = oldVec, runtime.GOMAXPROCS(oldProcs) }()
+	HasVecAsm = false
+	const rows, cols = 512, 16
+	out, x, w := make([]float32, rows), make([]float32, cols), make([]uint16, rows*cols)
+	for i := range x {
+		x[i] = float32(i) / 16
+	}
+	for i := range w {
+		w[i] = half.F32ToBF16(float32(i%7) / 16)
+	}
+	if !GemvRowsBF16Parallel(out, x, w, rows, cols) {
+		t.Fatal("parallel fallback rejected")
+	}
+	for r, got := range out {
+		if want := BF16DotF32(w[r*cols:(r+1)*cols], x); got != want {
+			t.Fatalf("fallback row=%d got=%g want=%g", r, got, want)
+		}
 	}
 }
 
