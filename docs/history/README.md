@@ -3,6 +3,7 @@
 These documents retain investigations, implementation logs and earlier plans. Read current [model guides](../models/README.md), [backend guidance](../backends/README.md) and [validation gates](../validation/validation-gates.md) before using an old command. Original dates, numbers and unsuccessful experiments remain part of the record. DiffusionGemma has a [separate history folder](diffusiongemma/README.md).
 
 * [Benchmark snapshot queue](benchmark-snapshot-queue.md)
+* [Cohere Transcribe 2.0 + who optimization log (historical)](cohere-who-optimization-log.md)
 * [CPU SIMD Coverage Audit](cpu-simd-coverage.md)
 * [Development log (historical)](development-log.md)
 * [Final backend coverage acceptance tracker](final-coverage-acceptance.md)
