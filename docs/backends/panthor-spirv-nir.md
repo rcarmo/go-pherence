@@ -88,12 +88,25 @@ the kernel driver.
    CPU SIMD oracle. The 63-module validation result only proves SPIR-V
    well-formedness, not numerical equivalence after Valhall lowering.
 
-## Lightweight ABI probe results (2026-12-19)
+## Permanent ABI probe (2026-12-19)
 
-A throwaway `spirv-dis` text parser under the project scratch directory
-extracted descriptors, push-constant struct sizes, workgroup memory and barrier
-counts from all 63 top-level modules. No Mesa build or GPU execution was
-involved. Results:
+The one-off `spirv-dis` text probe is now a regular Go test. The parser lives
+in `internal/spirvabi`, and `backends/vulkan/vulkan_abi_test.go` applies it to
+the checked-in `.spv` binaries (no external tool, no Vulkan device) and
+compares a structured summary against
+`backends/vulkan/testdata/vulkan-abi-summary.json`. Run it with
+`go test ./backends/vulkan -run '^TestVulkanShaderABISummary$'`; regenerate the
+fixture deliberately with `GO_PHERENCE_UPDATE_VULKAN_ABI_GOLDEN=1` after an
+authorised shader change. It runs as part of the normal `go test ./...` and
+`make host-test` gates. The test also enforces the current shape invariants
+(local size, <=40-byte push constants, set 0, 1-8 bindings, <=27,200 bytes of
+workgroup memory, and the workgroup/barrier pairing). A targeted profile run of
+the parser tests showed no material CPU samples and about 150 KB total
+allocation, dominated by the testing harness and the per-module declaration
+maps in `Parse`; no optimisation was justified at this size. Raw profiles were
+discarded after analysis.
+
+Results captured by the golden file:
 
 - **All 63 modules have descriptor bindings**, always `set=0`, with 2–8 bindings
   per kernel (`StorageBuffer` or `Uniform`); binding names come from the buffer
@@ -122,8 +135,6 @@ The NIR/Valhall compile path below therefore remains untested here.
 
 ## Remaining concrete experiments
 
-- Make the ABI probe permanent as a repository test/checker so shader drift is
-  visible (the run above was ad hoc and its scratch output was deleted).
 - Build a standalone `spirv_to_nir` probe against Mesa source for one small
   kernel (`rms_norm_f32.spv`) with panfrost `nir_options`; dump NIR and list any
   unsupported op or intrinsic. Do this in a disk-backed build tree, not `/tmp`.

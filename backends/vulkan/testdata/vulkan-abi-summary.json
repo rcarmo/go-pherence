@@ -1,0 +1,2953 @@
+{
+  "schema": 1,
+  "generator": "go test ./backends/vulkan -run '^TestVulkanShaderABISummary$'",
+  "target": "vulkan1.3",
+  "shaders": [
+    {
+      "name": "attention_f32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "K:k"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:v"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:output_data"
+        }
+      ],
+      "workgroupBytes": 9408,
+      "barriers": 6,
+      "extInsts": {
+        "Exp": 2
+      },
+      "opCount": 818
+    },
+    {
+      "name": "attention_f32_key32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "K:k"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:v"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:output_data"
+        }
+      ],
+      "workgroupBytes": 14528,
+      "barriers": 8,
+      "extInsts": {
+        "Exp": 2,
+        "Fma": 2
+      },
+      "opCount": 879
+    },
+    {
+      "name": "attention_f32_key32_outputilp.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "K:k"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:v"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:output_data"
+        }
+      ],
+      "workgroupBytes": 14528,
+      "barriers": 8,
+      "extInsts": {
+        "Exp": 2,
+        "Fma": 12
+      },
+      "opCount": 1022
+    },
+    {
+      "name": "attention_f32_key32_padded_extent.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "K:k"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:v"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:output_data"
+        }
+      ],
+      "workgroupBytes": 14528,
+      "barriers": 8,
+      "extInsts": {
+        "Exp": 2,
+        "Fma": 12
+      },
+      "opCount": 1028
+    },
+    {
+      "name": "attention_f32_key32_padded_extent_q48.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "K:k"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:v"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:output_data"
+        }
+      ],
+      "workgroupBytes": 27200,
+      "barriers": 8,
+      "extInsts": {
+        "Exp": 4,
+        "Fma": 36
+      },
+      "opCount": 1597
+    },
+    {
+      "name": "attention_f32_key32_scoreilp.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "K:k"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:v"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:output_data"
+        }
+      ],
+      "workgroupBytes": 14528,
+      "barriers": 8,
+      "extInsts": {
+        "Exp": 2,
+        "Fma": 3
+      },
+      "opCount": 889
+    },
+    {
+      "name": "attention_f32_key32_scoreilp_unroll4.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "K:k"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:v"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:output_data"
+        }
+      ],
+      "workgroupBytes": 14528,
+      "barriers": 8,
+      "extInsts": {
+        "Exp": 2,
+        "Fma": 9
+      },
+      "opCount": 990
+    },
+    {
+      "name": "attention_score.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "K:k_cache"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "S:scores"
+        }
+      ],
+      "workgroupBytes": 1024,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 268
+    },
+    {
+      "name": "channel_affine_relu_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Scale:scale"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Shift:shift"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:out_data"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Fma": 1
+      },
+      "opCount": 162
+    },
+    {
+      "name": "conv1d3_f32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 24,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "B:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "O:output_data"
+        }
+      ],
+      "workgroupBytes": 2048,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 389
+    },
+    {
+      "name": "conv2d_chw_f32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 36,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "O:output_data"
+        }
+      ],
+      "workgroupBytes": 8192,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 622
+    },
+    {
+      "name": "gelu_erf_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:out_data"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Exp": 1,
+        "FAbs": 1
+      },
+      "opCount": 217
+    },
+    {
+      "name": "gelu_original_tanh_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:out_data"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Exp": 1
+      },
+      "opCount": 123
+    },
+    {
+      "name": "gelu_tanh_mul_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Gate:gate"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Up:up"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Exp": 1
+      },
+      "opCount": 132
+    },
+    {
+      "name": "gemv_bf16_mixed.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:w"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "OUT:out_buf"
+        }
+      ],
+      "workgroupBytes": 1024,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 213
+    },
+    {
+      "name": "gemv_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:w"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "OUT:out_buf"
+        }
+      ],
+      "workgroupBytes": 1024,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 207
+    },
+    {
+      "name": "layer_norm_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Weight:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Bias:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:out_data"
+        }
+      ],
+      "workgroupBytes": 1024,
+      "barriers": 5,
+      "extInsts": {
+        "InverseSqrt": 1
+      },
+      "opCount": 366
+    },
+    {
+      "name": "linear_f16_weight_f32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "WeightF16:weight_packed"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Bias:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:out_data"
+        }
+      ],
+      "workgroupBytes": 2048,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 427
+    },
+    {
+      "name": "linear_f32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Weight:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Bias:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:out_data"
+        }
+      ],
+      "workgroupBytes": 2048,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 310
+    },
+    {
+      "name": "linear_f32_regtile.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "B:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "O:output_data"
+        }
+      ],
+      "workgroupBytes": 8192,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 485
+    },
+    {
+      "name": "linear_f32_regtile64.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "B:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "O:output_data"
+        }
+      ],
+      "workgroupBytes": 16384,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 475
+    },
+    {
+      "name": "linear_q5_decode4_f32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "B:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "O:output_data"
+        }
+      ],
+      "workgroupBytes": 16384,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 845
+    },
+    {
+      "name": "linear_q5_grouped_f32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "B:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "O:output_data"
+        }
+      ],
+      "workgroupBytes": 16384,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 744
+    },
+    {
+      "name": "linear_q8_weight_f32.spv",
+      "local": [
+        16,
+        16,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "WeightQ8:weight_packed"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Scale:scale"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Bias:bias"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:out_data"
+        }
+      ],
+      "workgroupBytes": 8192,
+      "barriers": 2,
+      "extInsts": {},
+      "opCount": 750
+    },
+    {
+      "name": "lstm_cell_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Gates:gates"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "CellIn:cell_in"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "HiddenOut:hidden_out"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "CellOut:cell_out"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Exp": 4
+      },
+      "opCount": 256
+    },
+    {
+      "name": "lstm_sequence_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 28,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Input:input_data"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "WeightIH:weight_ih"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "WeightHH:weight_hh"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "BiasIH:bias_ih"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "BiasHH:bias_hh"
+        },
+        {
+          "set": 0,
+          "binding": 5,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "HiddenState:hidden_state"
+        },
+        {
+          "set": 0,
+          "binding": 6,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "CellState:cell_state"
+        },
+        {
+          "set": 0,
+          "binding": 7,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Output:output_data"
+        }
+      ],
+      "workgroupBytes": 1024,
+      "barriers": 3,
+      "extInsts": {
+        "Exp": 4
+      },
+      "opCount": 784
+    },
+    {
+      "name": "rms_norm_bf16.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:w"
+        }
+      ],
+      "workgroupBytes": 1024,
+      "barriers": 3,
+      "extInsts": {
+        "InverseSqrt": 1
+      },
+      "opCount": 251
+    },
+    {
+      "name": "rms_norm_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "W:w"
+        }
+      ],
+      "workgroupBytes": 1024,
+      "barriers": 3,
+      "extInsts": {
+        "InverseSqrt": 1
+      },
+      "opCount": 210
+    },
+    {
+      "name": "rms_norm_no_scale_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Out:out_data"
+        }
+      ],
+      "workgroupBytes": 1024,
+      "barriers": 2,
+      "extInsts": {
+        "InverseSqrt": 1
+      },
+      "opCount": 205
+    },
+    {
+      "name": "rope_partial_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "CosSin:cs"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 176
+    },
+    {
+      "name": "rope_sequence_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "CosSin:cs"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 203
+    },
+    {
+      "name": "silu_mul_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "GATE:gate"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "UP:up"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "OUT:out_buf"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Exp": 1
+      },
+      "opCount": 115
+    },
+    {
+      "name": "training_adamw_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 40,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "P:parameter"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "G:gradient"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "M:moment"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:variance"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "E:ema"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Sqrt": 1
+      },
+      "opCount": 290
+    },
+    {
+      "name": "training_adamw_scaled_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 40,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "P:parameter"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "G:gradient"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "M:moment"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "V:variance"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "E:ema"
+        },
+        {
+          "set": 0,
+          "binding": 5,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "C:clip"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Sqrt": 1
+      },
+      "opCount": 303
+    },
+    {
+      "name": "training_attention_backward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 24,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "Q:q"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "K:k"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "V:v"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "P:probability"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "G:dout"
+        },
+        {
+          "set": 0,
+          "binding": 5,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "A:aux"
+        },
+        {
+          "set": 0,
+          "binding": 6,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 697
+    },
+    {
+      "name": "training_attention_forward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 24,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "Q:qv"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "K:kv"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "V:vv"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "A:av"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Fma": 3
+      },
+      "opCount": 1256
+    },
+    {
+      "name": "training_embedding_accumulate_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "P:previous"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "C:compact"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "I:index"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 242
+    },
+    {
+      "name": "training_embedding_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "X:xv"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "IDs:ids"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 694
+    },
+    {
+      "name": "training_eos_admission_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "X:hidden"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "B:bias"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 442
+    },
+    {
+      "name": "training_eos_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:xv"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "L:labels"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Exp": 1,
+        "FAbs": 2,
+        "Fma": 3,
+        "Log": 1
+      },
+      "opCount": 1170
+    },
+    {
+      "name": "training_gelu_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "G:gv"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Fma": 2
+      },
+      "opCount": 1323
+    },
+    {
+      "name": "training_global_norm_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "A:previous"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "B:stats"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "FAbs": 1,
+        "Sqrt": 1
+      },
+      "opCount": 643
+    },
+    {
+      "name": "training_layernorm_backward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "X:xhat"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "I:invstd"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "G:dy"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 350
+    },
+    {
+      "name": "training_linear_backward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "W:w"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "DY:dy"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "OUT:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Fma": 2
+      },
+      "opCount": 313
+    },
+    {
+      "name": "training_linear_dual_backward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "T:xt"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "G:gv"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "H:gt"
+        },
+        {
+          "set": 0,
+          "binding": 5,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Fma": 3
+      },
+      "opCount": 408
+    },
+    {
+      "name": "training_linear_dual_forward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "T:xt"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "B:bias"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Fma": 17
+      },
+      "opCount": 1906
+    },
+    {
+      "name": "training_lsd_loss_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "P:prediction"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "D:desired"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "L:logvar"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Exp": 1,
+        "FAbs": 3
+      },
+      "opCount": 342
+    },
+    {
+      "name": "training_mod_dual_backward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "A:av"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "AT:at"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "B:bv"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "BT:bt"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "G:gv"
+        },
+        {
+          "set": 0,
+          "binding": 5,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "H:gt"
+        },
+        {
+          "set": 0,
+          "binding": 6,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 425
+    },
+    {
+      "name": "training_mod_dual_forward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 12,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "A:av"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "AT:at"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "B:bv"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "BT:bt"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 262
+    },
+    {
+      "name": "training_norm_dual_backward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "T:xt"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "G:gv"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "H:gt"
+        },
+        {
+          "set": 0,
+          "binding": 5,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "S:stats"
+        },
+        {
+          "set": 0,
+          "binding": 6,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Fma": 2
+      },
+      "opCount": 1403
+    },
+    {
+      "name": "training_norm_dual_forward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "T:xt"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "W:weight"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "B:bias"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "S:stats"
+        },
+        {
+          "set": 0,
+          "binding": 5,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Fma": 6,
+        "InverseSqrt": 1
+      },
+      "opCount": 701
+    },
+    {
+      "name": "training_norm_stats_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:xv"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "FAbs": 4
+      },
+      "opCount": 290
+    },
+    {
+      "name": "training_relu_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "X:xv"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "G:gv"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 153
+    },
+    {
+      "name": "training_rope_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 16,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "X:xv"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "T:tv"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 216
+    },
+    {
+      "name": "training_row_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "X:xv"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "B:bv"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 319
+    },
+    {
+      "name": "training_silu_backward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "DY:dy"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "DX:dx"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "Exp": 1,
+        "FAbs": 1
+      },
+      "opCount": 162
+    },
+    {
+      "name": "training_silu_dual_adjoint_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "T:xt"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "G:gv"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "H:gt"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "FAbs": 1,
+        "Fma": 3
+      },
+      "opCount": 895
+    },
+    {
+      "name": "training_silu_dual_backward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "T:xt"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "GV:gv"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "GT:gt"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "DX:dx"
+        },
+        {
+          "set": 0,
+          "binding": 5,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "DT:dt"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "FAbs": 1,
+        "Fma": 3
+      },
+      "opCount": 892
+    },
+    {
+      "name": "training_silu_dual_forward_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "X:x"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "T:xt"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "FAbs": 1,
+        "Fma": 3
+      },
+      "opCount": 821
+    },
+    {
+      "name": "training_time_embedding_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 8,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "F:freq"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "T:times"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "A:av"
+        },
+        {
+          "set": 0,
+          "binding": 3,
+          "storage": "StorageBuffer",
+          "access": "ro",
+          "name": "B:bv"
+        },
+        {
+          "set": 0,
+          "binding": 4,
+          "storage": "StorageBuffer",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {
+        "FAbs": 1,
+        "Fma": 2
+      },
+      "opCount": 1200
+    },
+    {
+      "name": "training_vector_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 20,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "A:av"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "ro",
+          "name": "B:bv"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "wo",
+          "name": "O:result"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 196
+    },
+    {
+      "name": "vec_add_bf16.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "A:a"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "B:b"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "C:c"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 143
+    },
+    {
+      "name": "vec_add_f32.spv",
+      "local": [
+        256,
+        1,
+        1
+      ],
+      "capabilities": [
+        1
+      ],
+      "pushBytes": 4,
+      "bindings": [
+        {
+          "set": 0,
+          "binding": 0,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "A:a"
+        },
+        {
+          "set": 0,
+          "binding": 1,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "B:b"
+        },
+        {
+          "set": 0,
+          "binding": 2,
+          "storage": "Uniform",
+          "access": "rw",
+          "name": "C:c"
+        }
+      ],
+      "workgroupBytes": 0,
+      "barriers": 0,
+      "extInsts": {},
+      "opCount": 100
+    }
+  ]
+}
