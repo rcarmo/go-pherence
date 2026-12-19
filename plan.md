@@ -13,14 +13,6 @@ the user-facing results are in
 
 ## Pending
 
-### Review & cleanup
-
-- [ ] Review the full-episode transcript quality (`/tmp/atp721_full.vtt` —
-      102.9 min, 4 speakers / 698 segments), especially the 52–103 min second half
-      and speaker 3's 8 turns.
-- [ ] Decide the fate of `model/cohereasrv2/zz_seg_test.go` (scratch, marked
-      "remove before commit"): delete or keep.
-
 ### Deferred performance levers
 
 All low-priority; pursue only if a measurement shows the need.
