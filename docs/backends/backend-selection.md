@@ -21,6 +21,7 @@ The current model forward path still treats Vulkan as explicit/experimental rath
 | `GO_PHERENCE_GPU_DEBUG=1` | Enables NVIDIA init/module/stream/native-BF16/direct-ioctl diagnostics. |
 | `GO_PHERENCE_VULKAN_DEBUG=1` | Enables Vulkan discovery, device creation, shader, and wrapper diagnostics. |
 | `GO_PHERENCE_VULKAN_ALLOW_CPU=1` | Allows software Vulkan devices such as llvmpipe for shader debugging. Disabled by default. |
+| `GO_PHERENCE_VULKAN_ALLOW_UNCACHED_HOST=1` | Allows `NewVkSharedTensorArena` to use host-visible/coherent memory **without** `HOST_CACHED` (e.g. panvk on Mali). CPU borrows are coherent but uncached and can be much slower; cached storage is still preferred, and legacy arenas never gain CPU access. Disabled by default. |
 | `GO_PHERENCE_LOAD_DEBUG=1` | Enables loader, quantization, placement, LM-head, expert-pool, and VRAM budget diagnostics. |
 | `GO_PHERENCE_PREFILL_DEBUG=1` | Enables batched-prefill progress diagnostics. |
 

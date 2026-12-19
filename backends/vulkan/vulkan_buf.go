@@ -8,6 +8,7 @@ package vulkan
 import (
 	"context"
 	"fmt"
+	"os"
 	"unsafe"
 )
 
@@ -25,6 +26,10 @@ type VkBuf struct {
 	allocationBytes uint64 // zero only for non-owning test fixtures
 	heapIndex       uint32
 	memoryFlags     uint32 // actual selected memory type properties
+	// cpuBorrowable is set only for arenas that explicitly opted into scoped
+	// CPU/SIMD access at allocation. Host-visible/coherent memory without
+	// HOST_CACHED is admitted only via GO_PHERENCE_VULKAN_ALLOW_UNCACHED_HOST.
+	cpuBorrowable bool
 }
 
 // VkBufAlloc allocates a Vulkan buffer accessible from both host and device.
@@ -38,10 +43,14 @@ func VkBufAlloc(sizeBytes int) (*VkBuf, error) {
 
 // Caller owns vkLane through construction/publication (also used by arenas).
 func vkBufAllocLocked(sizeBytes int) (*VkBuf, error) {
-	return vkBufAllocFlagsLocked(sizeBytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+	return vkBufAllocFlagsLocked(sizeBytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false)
 }
 
-func vkBufAllocFlagsLocked(sizeBytes int, wantFlags uint32) (*VkBuf, error) {
+// vkBufAllocFlagsLocked selects memory types under the global lane. shared=true
+// marks a CPU/SIMD borrow arena: it prefers HOST_CACHED but can be explicitly
+// authorised to use uncached coherent memory on drivers (e.g. panvk) that do
+// not expose a cached host type. No fallback happens without that opt-in.
+func vkBufAllocFlagsLocked(sizeBytes int, wantFlags uint32, shared bool) (*VkBuf, error) {
 	if err := vkStatusLocked(); err != nil {
 		return nil, err
 	}
@@ -120,8 +129,11 @@ func vkBufAllocFlagsLocked(sizeBytes int, wantFlags uint32) (*VkBuf, error) {
 		return nil, err
 	}
 
-	// Shared CPU/SIMD arenas additionally require HOST_CACHED, with no silent
-	// fallback to uncached mappings. Legacy allocation selection is unchanged.
+	// Shared CPU/SIMD arenas prefer HOST_CACHED. An explicit opt-in admits an
+	// uncached-but-coherent type for drivers that expose no cached host type;
+	// the default still fails closed. Legacy selection is unchanged.
+	var baseFlags uint32 = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+	allowUncached := shared && os.Getenv("GO_PHERENCE_VULKAN_ALLOW_UNCACHED_HOST") == "1"
 	var props vkPhysicalDeviceMemoryProperties
 	vkGetPhysicalDeviceMemoryProperties(physical, unsafe.Pointer(&props))
 	if props.memoryTypeCount == 0 || props.memoryTypeCount > 32 || props.memoryHeapCount == 0 || props.memoryHeapCount > 16 {
@@ -134,14 +146,30 @@ func vkBufAllocFlagsLocked(sizeBytes int, wantFlags uint32) (*VkBuf, error) {
 			return nil, fmt.Errorf("invalid Vulkan memory heap index")
 		}
 	}
+	fallbackIdx := uint32(0xFFFFFFFF)
 	for i := uint32(0); i < props.memoryTypeCount; i++ {
 		heap := props.memoryTypes[i].heapIndex
-		if reqs.memoryTypeBits&(1<<i) != 0 && props.memoryTypes[i].propertyFlags&wantFlags == wantFlags && vkHeapFitsLocked(heap, props.memoryHeaps[heap].size, reqs.size) {
+		flags := props.memoryTypes[i].propertyFlags
+		if reqs.memoryTypeBits&(1<<i) == 0 || !vkHeapFitsLocked(heap, props.memoryHeaps[heap].size, reqs.size) {
+			continue
+		}
+		if flags&wantFlags == wantFlags {
 			memTypeIdx = i
 			break
 		}
+		// Cached storage is preferred; record an uncached coherent fallback
+		// only for explicitly authorised shared arenas.
+		if allowUncached && fallbackIdx == 0xFFFFFFFF && flags&baseFlags == baseFlags {
+			fallbackIdx = i
+		}
 	}
 	if memTypeIdx == 0xFFFFFFFF {
+		memTypeIdx = fallbackIdx
+	}
+	if memTypeIdx == 0xFFFFFFFF {
+		if shared {
+			return nil, fmt.Errorf("no suitable memory type (shared CPU arena requires host-visible/coherent/cached storage; set GO_PHERENCE_VULKAN_ALLOW_UNCACHED_HOST=1 to authorise uncached coherent storage)")
+		}
 		return nil, fmt.Errorf("no suitable memory type")
 	}
 
@@ -182,7 +210,17 @@ func vkBufAllocFlagsLocked(sizeBytes int, wantFlags uint32) (*VkBuf, error) {
 		return nil, fmt.Errorf("vkMapMemory returned nil pointer")
 	}
 	committed = true
-	return &VkBuf{device: device, buf: buf, mem: mem, size: uint64(sizeBytes), mapped: mapped, allocationBytes: allocationBytes, heapIndex: heapIndex, memoryFlags: props.memoryTypes[memTypeIdx].propertyFlags}, nil
+	return &VkBuf{
+		device:          device,
+		buf:             buf,
+		mem:             mem,
+		size:            uint64(sizeBytes),
+		mapped:          mapped,
+		allocationBytes: allocationBytes,
+		heapIndex:       heapIndex,
+		memoryFlags:     props.memoryTypes[memTypeIdx].propertyFlags,
+		cpuBorrowable:   shared && props.memoryTypes[memTypeIdx].propertyFlags&baseFlags == baseFlags,
+	}, nil
 }
 
 // Upload copies float32 data to the buffer. Invalid inputs are ignored for

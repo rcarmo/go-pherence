@@ -3,6 +3,7 @@ package vulkan
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -42,12 +43,17 @@ func TestVulkanOfflineSharedMemorySelection(t *testing.T) {
 	}
 	m.props.memoryTypes[1].propertyFlags = 6
 	before := m.allocates
-	if _, err := NewVkSharedTensorArena(context.Background(), 64); err == nil {
+	denied, err := NewVkSharedTensorArena(context.Background(), 64)
+	if err == nil {
 		t.Fatal("silently fell back to uncached")
+	}
+	if !strings.Contains(err.Error(), "GO_PHERENCE_VULKAN_ALLOW_UNCACHED_HOST") {
+		t.Fatalf("denial did not name explicit opt-in: %v", err)
 	}
 	if m.allocates != before || m.destroys != 2 || m.frees != 1 {
 		t.Fatal("failed selection leaked/mutated allocation")
 	}
+	_ = denied
 	legacy, err := NewVkTensorArena(context.Background(), 64)
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +61,79 @@ func TestVulkanOfflineSharedMemorySelection(t *testing.T) {
 	tensor, _ := legacy.AllocF32(context.Background(), 4)
 	if err := tensor.WithCPURead(context.Background(), func([]float32) error { t.Fatal("borrowed uncached"); return nil }); err == nil {
 		t.Fatal("uncached borrow admitted")
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestVulkanOfflineSharedMemoryUncachedOptIn models panvk: a coherent
+// host-visible memory type with no HOST_CACHED bit. The explicit env gate must
+// admit it for scoped CPU borrow, while cached storage stays preferred and the
+// legacy arena remains non-borrowable.
+func TestVulkanOfflineSharedMemoryUncachedOptIn(t *testing.T) {
+	offlineVK(t)
+	m := mockMemory(t)
+	m.props.memoryTypeCount = 2
+	m.props.memoryTypes[0] = vkMemoryType{propertyFlags: 6, heapIndex: 0}
+	m.props.memoryTypes[1] = vkMemoryType{propertyFlags: 14, heapIndex: 0}
+	t.Setenv("GO_PHERENCE_VULKAN_ALLOW_UNCACHED_HOST", "1")
+	ctx := context.Background()
+
+	// A cached candidate later in the list still wins over uncached.
+	cached, err := NewVkSharedTensorArena(ctx, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.selected) != 1 || m.selected[0] != 1 || cached.state.buffer.memoryFlags != 14 {
+		t.Fatal("cached storage was not preferred under explicit opt-in")
+	}
+	if !cached.state.buffer.cpuBorrowable {
+		t.Fatal("cached shared arena not borrowable")
+	}
+	if err := cached.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// With no cached candidate the opted-in fallback is admitted.
+	m.props.memoryTypes[1].propertyFlags = 6
+	uncached, err := NewVkSharedTensorArena(ctx, 64)
+	if err != nil {
+		t.Fatalf("opted-in uncached allocation failed: %v", err)
+	}
+	if len(m.selected) != 2 || m.selected[1] != 0 || uncached.state.buffer.memoryFlags != 6 {
+		t.Fatal("did not select the uncached coherent type")
+	}
+	if !uncached.state.buffer.cpuBorrowable {
+		t.Fatal("uncached shared arena not borrowable under opt-in")
+	}
+	tensor, err := uncached.AllocF32(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tensor.Upload(ctx, []float32{1.5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tensor.WithCPURead(ctx, func(v []float32) error {
+		if len(v) != 1 || v[0] != 1.5 {
+			return errors.New("uncached CPU read mismatch")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("uncached CPU borrow: %v", err)
+	}
+	if err := uncached.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The legacy arena never gains CPU borrow rights from the opt-in.
+	legacy, err := NewVkTensorArena(ctx, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _ := legacy.AllocF32(ctx, 1)
+	if err := v.WithCPURead(ctx, func([]float32) error { return nil }); err == nil {
+		t.Fatal("legacy arena became CPU-borrowable under opt-in")
 	}
 	if err := legacy.Close(); err != nil {
 		t.Fatal(err)

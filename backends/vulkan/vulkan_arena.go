@@ -37,22 +37,24 @@ type VkTensorArenaStats struct {
 }
 
 func NewVkTensorArena(ctx context.Context, capacityBytes int) (*VkTensorArena, error) {
-	return newVkTensorArena(ctx, capacityBytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+	return newVkTensorArena(ctx, capacityBytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false)
 }
 
-// NewVkSharedTensorArena requires coherent, CPU-cached native memory. No
-// uncached fallback is permitted. It enables scoped CPU/SIMD access to the
-// same allocation used by Vulkan; it does not initialise a device.
+// NewVkSharedTensorArena prefers coherent, CPU-cached native memory. It enables
+// scoped CPU/SIMD access to the same allocation used by Vulkan; it does not
+// initialise a device. Drivers without a cached host memory type (e.g. panvk)
+// require the explicit GO_PHERENCE_VULKAN_ALLOW_UNCACHED_HOST=1 opt-in; there
+// is never a silent fallback to uncached storage.
 func NewVkSharedTensorArena(ctx context.Context, capacityBytes int) (*VkTensorArena, error) {
-	return newVkTensorArena(ctx, capacityBytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+	return newVkTensorArena(ctx, capacityBytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)
 }
 
-func newVkTensorArena(ctx context.Context, capacityBytes int, flags uint32) (*VkTensorArena, error) {
+func newVkTensorArena(ctx context.Context, capacityBytes int, flags uint32, shared bool) (*VkTensorArena, error) {
 	if err := vkAcquire(ctx); err != nil {
 		return nil, err
 	}
 	defer vkRelease()
-	buffer, err := vkBufAllocFlagsLocked(capacityBytes, flags)
+	buffer, err := vkBufAllocFlagsLocked(capacityBytes, flags, shared)
 	if err != nil {
 		return nil, err
 	}
@@ -301,9 +303,8 @@ func (t *VkTensorF32) withCPU(ctx context.Context, callback func([]float32) erro
 	if err != nil {
 		return err
 	}
-	const required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
-	if binding.buffer.memoryFlags&required != required {
-		return fmt.Errorf("Vulkan CPU borrow requires host-visible/coherent/cached memory")
+	if !binding.buffer.cpuBorrowable {
+		return fmt.Errorf("Vulkan CPU borrow requires an explicitly shared host-visible/coherent allocation")
 	}
 	if t.offset%4 != 0 || t.size%4 != 0 || uintptr(binding.buffer.mapped)%4 != 0 || t.size/4 > uint64(int(^uint(0)>>1)) {
 		return fmt.Errorf("invalid Vulkan CPU F32 alignment/size")
