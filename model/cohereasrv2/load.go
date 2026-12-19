@@ -237,6 +237,16 @@ func Load(modelDir string, timed bool) (*Model, error) {
 			return fail(err)
 		}
 	}
+	// Every tensor has now been copied into the heap (getF32 widens BF16→F32
+	// and no borrowed GetRaw views are retained), so the memory-mapped
+	// checkpoint is no longer needed. Release it before prepacking: reading the
+	// tensors touched every page, so leaving the mapping in place pinned ~4.3 GB
+	// of resident file pages that would otherwise overlap the prepacked panels
+	// and the whole transcription, inflating peak RSS. Close is idempotent, so
+	// the error paths above (which close via fail) stay safe.
+	_ = source.Close()
+	m.source = nil
+
 	if err := packExecutionWeights(m); err != nil {
 		return fail(err)
 	}
@@ -245,7 +255,9 @@ func Load(modelDir string, timed bool) (*Model, error) {
 	return m, nil
 }
 
-// Close releases the mapped checkpoint source.
+// Close releases the mapped checkpoint source. Load already unmaps it once the
+// weights are copied into the heap, so this is normally an idempotent no-op; it
+// is kept for API compatibility and to guard against future lazy readers.
 func (m *Model) Close() error {
 	if m == nil || m.source == nil {
 		return nil

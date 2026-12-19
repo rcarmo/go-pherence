@@ -17,6 +17,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -88,6 +90,17 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if !opts.silent {
 		fmt.Fprintf(stderr, "diarized %d speakers / %d turns in %s\n", diar.SpeakerCount, len(diar.Turns), time.Since(started).Round(time.Millisecond))
 	}
+
+	// Who's graph runs leave a multi-GB transient heap (mel/conv intermediates
+	// computed over the whole recording). The Cohere model then maps ~16 GB of
+	// F32 weights plus prepacked panels. Go does not return Who's idle pages to
+	// the OS on its own and Cohere's allocations do not reuse them, so without
+	// this the two heaps coexist and peak RSS is roughly their sum (~27 GB on a
+	// 103-minute episode). Releasing Who's memory first keeps the peak at the
+	// larger single model (~18 GB).
+	whoModel = nil
+	runtime.GC()
+	debug.FreeOSMemory()
 
 	asr, err := cohereasrv2.Load(opts.modelDir, true)
 	if err != nil {
