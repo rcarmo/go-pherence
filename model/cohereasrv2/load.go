@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
 	"github.com/rcarmo/go-pherence/loader/weights"
 )
@@ -86,22 +87,23 @@ type preEncodeWeights struct {
 }
 
 type encFF struct {
-	norm         []float32 // [EncHidden]
-	gateW, gateB []float32 // [EncInter,EncHidden], [EncInter]
-	upW, upB     []float32
-	downW, downB []float32 // [EncHidden,EncInter], [EncHidden]
-	// gateP/upP/downP hold prepacked 16-column panels for the packed
-	// parallel GEMM (nil when unpacked or SIMD-less).
-	gateP, upP, downP []float32
+	norm []float32 // [EncHidden]
+	// gateW/upW/downW are zero-copy BF16 views into the mmap'd checkpoint;
+	// gemmRowsPBf16 widens each into scratch per call. Biases stay F32.
+	gateW      []uint16 // [EncInter,EncHidden]
+	upW        []uint16 // [EncInter,EncHidden]
+	downW      []uint16 // [EncHidden,EncInter]
+	gateB, upB []float32
+	downB      []float32 // [EncHidden]
 }
 
 type encAttn struct {
-	norm       []float32 // [EncHidden]
-	qW, kW, vW []float32 // [EncHidden,EncHidden] (no bias)
+	norm []float32 // [EncHidden]
+	// qW/kW/vW/outW are zero-copy BF16 views (see encFF); norms/bias stay F32.
+	qW, kW, vW []uint16 // [EncHidden,EncHidden] (no bias)
+	outW       []uint16
 	qN, kN     []float32 // [EncHeadDim]
-	outW, outB []float32
-	// qP/kP/vP/outP hold prepacked panels (see encFF).
-	qP, kP, vP, outP []float32
+	outB       []float32
 }
 
 type encLayer struct {
@@ -109,15 +111,13 @@ type encLayer struct {
 	ff2      encFF
 	self     encAttn
 	normConv []float32
-	pw1W     []float32 // [2*EncHidden,EncHidden]
+	pw1W     []uint16  // [2*EncHidden,EncHidden] BF16 view
 	pw1B     []float32 // [2*EncHidden]
 	// dwW/dwB carry the BatchNorm folded into the depthwise kernel.
 	dwW  []float32 // [EncHidden*9]
 	dwB  []float32 // [EncHidden]
-	pw2W []float32 // [EncHidden,EncHidden]
+	pw2W []uint16  // [EncHidden,EncHidden] BF16 view
 	pw2B []float32
-	// pw1P/pw2P hold prepacked panels (see encFF).
-	pw1P, pw2P []float32
 }
 
 type decLayer struct {
@@ -237,15 +237,12 @@ func Load(modelDir string, timed bool) (*Model, error) {
 			return fail(err)
 		}
 	}
-	// Every tensor has now been copied into the heap (getF32 widens BF16→F32
-	// and no borrowed GetRaw views are retained), so the memory-mapped
-	// checkpoint is no longer needed. Release it before prepacking: reading the
-	// tensors touched every page, so leaving the mapping in place pinned ~4.3 GB
-	// of resident file pages that would otherwise overlap the prepacked panels
-	// and the whole transcription, inflating peak RSS. Close is idempotent, so
-	// the error paths above (which close via fail) stay safe.
-	_ = source.Close()
-	m.source = nil
+	// The encoder GEMM weights are retained as zero-copy BF16 views into this
+	// memory-mapped checkpoint (getBF16View), so the mapping must stay alive for
+	// the model's lifetime. Those pages are reclaimable file cache rather than
+	// anonymous heap — the point of this design. Close() unmaps them at teardown.
+	// (Earlier revisions unmap'd here once every tensor had been copied to the
+	// heap; that is reversed now that the heap F32/prepacked copies are gone.)
 
 	if err := packExecutionWeights(m); err != nil {
 		return fail(err)
@@ -276,6 +273,30 @@ func getF32(source weights.Source, name string, shape ...int) ([]float32, error)
 		return nil, fmt.Errorf("cohereasrv2: tensor %s shape %v, want %v", name, got, shape)
 	}
 	return values, nil
+}
+
+// getBF16View returns a zero-copy BF16 view of a checkpoint tensor, borrowing
+// bytes directly from the memory-mapped source with no heap copy. The view is
+// valid only until the source is closed, so Load must retain the source for the
+// model's lifetime; this keeps multi-gigabyte weights as reclaimable page cache
+// rather than anonymous RAM. The tensor must be BF16 dtype.
+func getBF16View(source weights.Source, name string, shape ...int) ([]uint16, error) {
+	raw, dtype, got, err := source.GetRaw(name)
+	if err != nil {
+		return nil, fmt.Errorf("cohereasrv2: load %s: %w", name, err)
+	}
+	if dtype != "BF16" {
+		return nil, fmt.Errorf("cohereasrv2: tensor %s is %s, want BF16", name, dtype)
+	}
+	if len(shape) > 0 && !sameShape(got, shape) {
+		return nil, fmt.Errorf("cohereasrv2: tensor %s shape %v, want %v", name, got, shape)
+	}
+	if len(raw)%2 != 0 {
+		return nil, fmt.Errorf("cohereasrv2: tensor %s byte length %d not divisible by 2", name, len(raw))
+	}
+	// BF16 is stored little-endian, identical to the native uint16 layout on
+	// arm64/amd64, so reinterpreting the borrowed bytes is exact and lossless.
+	return unsafe.Slice((*uint16)(unsafe.Pointer(unsafe.SliceData(raw))), len(raw)/2), nil
 }
 
 func sameShape(got, want []int) bool {
@@ -350,19 +371,19 @@ func (m *Model) loadEncoderLayers(source weights.Source, n int) ([]encLayer, err
 		if err != nil {
 			return nil, err
 		}
-		if l.ff1.gateW, err = getF32(source, p+"feed_forward1.gate_proj.weight", m.encI, m.encH); err != nil {
+		if l.ff1.gateW, err = getBF16View(source, p+"feed_forward1.gate_proj.weight", m.encI, m.encH); err != nil {
 			return nil, err
 		}
 		if l.ff1.gateB, err = getF32(source, p+"feed_forward1.gate_proj.bias", m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff1.upW, err = getF32(source, p+"feed_forward1.up_proj.weight", m.encI, m.encH); err != nil {
+		if l.ff1.upW, err = getBF16View(source, p+"feed_forward1.up_proj.weight", m.encI, m.encH); err != nil {
 			return nil, err
 		}
 		if l.ff1.upB, err = getF32(source, p+"feed_forward1.up_proj.bias", m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff1.downW, err = getF32(source, p+"feed_forward1.down_proj.weight", m.encH, m.encI); err != nil {
+		if l.ff1.downW, err = getBF16View(source, p+"feed_forward1.down_proj.weight", m.encH, m.encI); err != nil {
 			return nil, err
 		}
 		if l.ff1.downB, err = getF32(source, p+"feed_forward1.down_proj.bias", m.encH); err != nil {
@@ -372,19 +393,19 @@ func (m *Model) loadEncoderLayers(source weights.Source, n int) ([]encLayer, err
 		if err != nil {
 			return nil, err
 		}
-		if l.ff2.gateW, err = getF32(source, p+"feed_forward2.gate_proj.weight", m.encI, m.encH); err != nil {
+		if l.ff2.gateW, err = getBF16View(source, p+"feed_forward2.gate_proj.weight", m.encI, m.encH); err != nil {
 			return nil, err
 		}
 		if l.ff2.gateB, err = getF32(source, p+"feed_forward2.gate_proj.bias", m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff2.upW, err = getF32(source, p+"feed_forward2.up_proj.weight", m.encI, m.encH); err != nil {
+		if l.ff2.upW, err = getBF16View(source, p+"feed_forward2.up_proj.weight", m.encI, m.encH); err != nil {
 			return nil, err
 		}
 		if l.ff2.upB, err = getF32(source, p+"feed_forward2.up_proj.bias", m.encI); err != nil {
 			return nil, err
 		}
-		if l.ff2.downW, err = getF32(source, p+"feed_forward2.down_proj.weight", m.encH, m.encI); err != nil {
+		if l.ff2.downW, err = getBF16View(source, p+"feed_forward2.down_proj.weight", m.encH, m.encI); err != nil {
 			return nil, err
 		}
 		if l.ff2.downB, err = getF32(source, p+"feed_forward2.down_proj.bias", m.encH); err != nil {
@@ -394,13 +415,13 @@ func (m *Model) loadEncoderLayers(source weights.Source, n int) ([]encLayer, err
 		if err != nil {
 			return nil, err
 		}
-		if l.self.qW, err = getF32(source, p+"self_attn.linear_q.weight", m.encH, m.encH); err != nil {
+		if l.self.qW, err = getBF16View(source, p+"self_attn.linear_q.weight", m.encH, m.encH); err != nil {
 			return nil, err
 		}
-		if l.self.kW, err = getF32(source, p+"self_attn.linear_k.weight", m.encH, m.encH); err != nil {
+		if l.self.kW, err = getBF16View(source, p+"self_attn.linear_k.weight", m.encH, m.encH); err != nil {
 			return nil, err
 		}
-		if l.self.vW, err = getF32(source, p+"self_attn.linear_v.weight", m.encH, m.encH); err != nil {
+		if l.self.vW, err = getBF16View(source, p+"self_attn.linear_v.weight", m.encH, m.encH); err != nil {
 			return nil, err
 		}
 		if l.self.qN, err = getF32(source, p+"self_attn.q_norm.weight", m.encD); err != nil {
@@ -409,7 +430,7 @@ func (m *Model) loadEncoderLayers(source weights.Source, n int) ([]encLayer, err
 		if l.self.kN, err = getF32(source, p+"self_attn.k_norm.weight", m.encD); err != nil {
 			return nil, err
 		}
-		if l.self.outW, err = getF32(source, p+"self_attn.linear_out.weight", m.encH, m.encH); err != nil {
+		if l.self.outW, err = getBF16View(source, p+"self_attn.linear_out.weight", m.encH, m.encH); err != nil {
 			return nil, err
 		}
 		if l.self.outB, err = getF32(source, p+"self_attn.linear_out.bias", m.encH); err != nil {
@@ -419,7 +440,7 @@ func (m *Model) loadEncoderLayers(source weights.Source, n int) ([]encLayer, err
 		if err != nil {
 			return nil, err
 		}
-		if l.pw1W, err = getF32(source, p+"conv.pointwise_conv1.weight", 2*m.encH, m.encH, 1); err != nil {
+		if l.pw1W, err = getBF16View(source, p+"conv.pointwise_conv1.weight", 2*m.encH, m.encH, 1); err != nil {
 			return nil, err
 		}
 		if l.pw1B, err = getF32(source, p+"conv.pointwise_conv1.bias", 2*m.encH); err != nil {
@@ -453,7 +474,7 @@ func (m *Model) loadEncoderLayers(source weights.Source, n int) ([]encLayer, err
 		l.dwW = make([]float32, m.encH*9)
 		l.dwB = make([]float32, m.encH)
 		foldDepthwise(&l.dwW, &l.dwB, dwW, dwB, mu, varVar, gain, bnB, m.encH)
-		if l.pw2W, err = getF32(source, p+"conv.pointwise_conv2.weight", m.encH, m.encH, 1); err != nil {
+		if l.pw2W, err = getBF16View(source, p+"conv.pointwise_conv2.weight", m.encH, m.encH, 1); err != nil {
 			return nil, err
 		}
 		if l.pw2B, err = getF32(source, p+"conv.pointwise_conv2.bias", m.encH); err != nil {

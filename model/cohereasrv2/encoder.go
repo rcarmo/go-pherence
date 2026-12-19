@@ -31,6 +31,11 @@ type encoderScratch struct {
 	packedK []float32
 	// siluScratch backs the exp(-x) temporary in SiLUMulExpTo.
 	siluScratch []float32
+	// wF/wP are the per-call materialization scratch for BF16 encoder weights:
+	// wF holds the BF16->F32 widening of the current matrix, wP its prepacked
+	// panels. Sized for the largest encoder matrix (encI*encH) and reused across
+	// every layer GEMM in an encode (GEMMs run sequentially, so no locking).
+	wF, wP []float32
 	// ropeT points at the model's encoder rotary table (nil disables RoPE).
 	ropeT []float32
 }
@@ -62,6 +67,8 @@ func (sc *encoderScratch) ensure(m *Model, frames, t int) {
 	}
 	need(&sc.packedK, 8*((t/16)*m.encD*16))
 	need(&sc.siluScratch, t*m.encI)
+	need(&sc.wF, m.encI*m.encH)
+	need(&sc.wP, m.encI*m.encH)
 }
 
 // encodeTaps carries the auxiliary-head inputs captured during the encoder
@@ -366,38 +373,38 @@ func (l encLayer) run(m *Model, sc *encoderScratch, t int) {
 	w := m.encH
 	// FF1
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.ff1.norm, t, w, rmsEps)
-	gemmRowsP(sc.u[:t*m.encI], sc.z[:t*w], l.ff1.gateW, l.ff1.gateP, t, m.encI, w)
-	gemmRowsP(sc.v[:t*m.encI], sc.z[:t*w], l.ff1.upW, l.ff1.upP, t, m.encI, w)
+	gemmRowsPBf16(sc.u[:t*m.encI], sc.z[:t*w], l.ff1.gateW, sc, t, m.encI, w)
+	gemmRowsPBf16(sc.v[:t*m.encI], sc.z[:t*w], l.ff1.upW, sc, t, m.encI, w)
 	addBiasInPlace(sc.u[:t*m.encI], l.ff1.gateB)
 	addBiasInPlace(sc.v[:t*m.encI], l.ff1.upB)
 	siluGateInPlace(sc.u[:t*m.encI], sc.v[:t*m.encI], sc.siluScratch[:t*m.encI], t, m.encI)
-	gemmRowsP(sc.z[:t*w], sc.u[:t*m.encI], l.ff1.downW, l.ff1.downP, t, w, m.encI)
+	gemmRowsPBf16(sc.z[:t*w], sc.u[:t*m.encI], l.ff1.downW, sc, t, w, m.encI)
 	scaleResidualAdd(sc.x[:t*w], sc.z[:t*w], l.ff1.downB, t, w, 0.5)
 	// Self-attention (encoder: 8 heads, no cache, no mask).
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.self.norm, t, w, rmsEps)
-	gemmRowsP(sc.q[:t*w], sc.z[:t*w], l.self.qW, l.self.qP, t, w, w)
-	gemmRowsP(sc.k[:t*w], sc.z[:t*w], l.self.kW, l.self.kP, t, w, w)
-	gemmRowsP(sc.val[:t*w], sc.z[:t*w], l.self.vW, l.self.vP, t, w, w)
+	gemmRowsPBf16(sc.q[:t*w], sc.z[:t*w], l.self.qW, sc, t, w, w)
+	gemmRowsPBf16(sc.k[:t*w], sc.z[:t*w], l.self.kW, sc, t, w, w)
+	gemmRowsPBf16(sc.val[:t*w], sc.z[:t*w], l.self.vW, sc, t, w, w)
 	headNormRows(sc.q[:t*w], l.self.qN, t, m.encD, EncHeads, 0, sc.ropeT)
 	headNormRows(sc.k[:t*w], l.self.kN, t, m.encD, EncHeads, 0, sc.ropeT)
 	attend(sc.att[:t*w], sc.q[:t*w], sc.k[:t*w], sc.val[:t*w], t, t, m.encD, 8, false, sc.scores, sc.packedK)
-	gemmRowsP(sc.z[:t*w], sc.att[:t*w], l.self.outW, l.self.outP, t, w, w)
+	gemmRowsPBf16(sc.z[:t*w], sc.att[:t*w], l.self.outW, sc, t, w, w)
 	biasResidualAdd(sc.x[:t*w], sc.z[:t*w], l.self.outB, t, w)
 	// Conv module.
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.normConv, t, w, rmsEps)
-	gemmRowsP(sc.u[:t*2*w], sc.z[:t*w], l.pw1W, l.pw1P, t, 2*w, w)
+	gemmRowsPBf16(sc.u[:t*2*w], sc.z[:t*w], l.pw1W, sc, t, 2*w, w)
 	gluInto(sc.v[:t*w], sc.u[:t*2*w], l.pw1B, sc.siluScratch[:t*w], t, w)
 	depthwiseSilu(sc.u[:t*w], sc.v[:t*w], l.dwW, l.dwB, sc.siluScratch[:t*w], t, w)
-	gemmRowsP(sc.z[:t*w], sc.u[:t*w], l.pw2W, l.pw2P, t, w, w)
+	gemmRowsPBf16(sc.z[:t*w], sc.u[:t*w], l.pw2W, sc, t, w, w)
 	biasResidualAdd(sc.x[:t*w], sc.z[:t*w], l.pw2B, t, w)
 	// FF2
 	rmsNormRows(sc.z[:t*w], sc.x[:t*w], l.ff2.norm, t, w, rmsEps)
-	gemmRowsP(sc.u[:t*m.encI], sc.z[:t*w], l.ff2.gateW, l.ff2.gateP, t, m.encI, w)
-	gemmRowsP(sc.v[:t*m.encI], sc.z[:t*w], l.ff2.upW, l.ff2.upP, t, m.encI, w)
+	gemmRowsPBf16(sc.u[:t*m.encI], sc.z[:t*w], l.ff2.gateW, sc, t, m.encI, w)
+	gemmRowsPBf16(sc.v[:t*m.encI], sc.z[:t*w], l.ff2.upW, sc, t, m.encI, w)
 	addBiasInPlace(sc.u[:t*m.encI], l.ff2.gateB)
 	addBiasInPlace(sc.v[:t*m.encI], l.ff2.upB)
 	siluGateInPlace(sc.u[:t*m.encI], sc.v[:t*m.encI], sc.siluScratch[:t*m.encI], t, m.encI)
-	gemmRowsP(sc.z[:t*w], sc.u[:t*m.encI], l.ff2.downW, l.ff2.downP, t, w, m.encI)
+	gemmRowsPBf16(sc.z[:t*w], sc.u[:t*m.encI], l.ff2.downW, sc, t, w, m.encI)
 	scaleResidualAdd(sc.x[:t*w], sc.z[:t*w], l.ff2.downB, t, w, 0.5)
 }
 
@@ -467,6 +474,26 @@ func gemmRowsP(out, x, w, p []float32, batch, rows, cols int) {
 		}
 	}
 	gemmRows(out, x, w, batch, rows, cols)
+}
+
+// gemmRowsPBf16 runs a GEMM whose weight matrix is a zero-copy BF16 view into
+// the mmap'd checkpoint. It widens the BF16 weights into sc.wF, prepacks them
+// into sc.wP, and dispatches to the same packed parallel kernel gemmRowsP uses,
+// so results are bit-identical to the F32 path (BF16->F32 widening is lossless
+// and the accumulation order is unchanged). The scratch is reused across calls;
+// encoder GEMMs run sequentially within an encode, so no locking is needed.
+func gemmRowsPBf16(out, x []float32, w []uint16, sc *encoderScratch, batch, rows, cols int) {
+	n := rows * cols
+	wF := sc.wF[:n]
+	simd.BF16ToF32SliceInto(w[:n], wF)
+	var wP []float32
+	if batch >= 16 && rows >= 256 && cols >= 256 && simd.HasSgemmAsm {
+		wP = sc.wP[:n]
+		if _, err := simd.PackSgemmNTWeightsInto(wF, rows, cols, cols, wP); err != nil {
+			wP = nil
+		}
+	}
+	gemmRowsP(out, x, wF, wP, batch, rows, cols)
 }
 
 func scalarGemmRows(out, x, w []float32, batch, rows, cols int) {

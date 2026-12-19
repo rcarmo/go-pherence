@@ -37,45 +37,10 @@ func packExecutionWeights(m *Model) error {
 		return nil
 	}
 	var err error
-	for i := range m.enc {
-		l := &m.enc[i]
-		if l.ff1.gateP, err = packOne(l.ff1.gateW, m.encI, m.encH); err != nil {
-			return err
-		}
-		if l.ff1.upP, err = packOne(l.ff1.upW, m.encI, m.encH); err != nil {
-			return err
-		}
-		if l.ff1.downP, err = packOne(l.ff1.downW, m.encH, m.encI); err != nil {
-			return err
-		}
-		if l.self.qP, err = packOne(l.self.qW, m.encH, m.encH); err != nil {
-			return err
-		}
-		if l.self.kP, err = packOne(l.self.kW, m.encH, m.encH); err != nil {
-			return err
-		}
-		if l.self.vP, err = packOne(l.self.vW, m.encH, m.encH); err != nil {
-			return err
-		}
-		if l.self.outP, err = packOne(l.self.outW, m.encH, m.encH); err != nil {
-			return err
-		}
-		if l.pw1P, err = packOne(l.pw1W, 2*m.encH, m.encH); err != nil {
-			return err
-		}
-		if l.pw2P, err = packOne(l.pw2W, m.encH, m.encH); err != nil {
-			return err
-		}
-		if l.ff2.gateP, err = packOne(l.ff2.gateW, m.encI, m.encH); err != nil {
-			return err
-		}
-		if l.ff2.upP, err = packOne(l.ff2.upW, m.encI, m.encH); err != nil {
-			return err
-		}
-		if l.ff2.downP, err = packOne(l.ff2.downW, m.encH, m.encI); err != nil {
-			return err
-		}
-	}
+	// The encoder stack's GEMM weights are BF16 mmap views materialized per call
+	// (gemmRowsPBf16), so they are deliberately NOT prepacked here. Only the F32
+	// weights that run at batch>=64 still get load-time panels: the bridge,
+	// cross-attention K/V, the pre-encode output/conv heads and the timing heads.
 	if m.bridgeP, err = packOne(m.bridge, DecHidden, m.encH); err != nil {
 		return err
 	}

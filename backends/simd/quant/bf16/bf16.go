@@ -138,6 +138,21 @@ func BF16ToF32Slice(bf16 []uint16) []float32 {
 	return out
 }
 
+// BF16ToF32SliceInto widens src (BF16) into a pre-sized dst (F32) — the
+// zero-allocation counterpart of BF16ToF32Slice. The widening is lossless (BF16
+// occupies the top 16 bits of F32), so it is bit-identical to BF16ToF32Slice.
+// Used to materialize mmap'd checkpoint weights into scratch buffers for F32
+// kernels without copying them onto the anonymous heap.
+func BF16ToF32SliceInto(src []uint16, dst []float32) {
+	n := len(src)
+	if len(dst) < n {
+		n = len(dst)
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = BF16ToF32(src[i])
+	}
+}
+
 // BF16SlicePtr returns unsafe pointer for passing to assembly.
 func BF16SlicePtr(s []uint16) unsafe.Pointer {
 	if len(s) == 0 {

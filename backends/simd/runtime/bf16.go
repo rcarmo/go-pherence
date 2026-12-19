@@ -34,4 +34,8 @@ func BF16GemvNTChecked(out []uint16, x []uint16, w []float32, inDim, outDim int)
 }
 func BF16FromF32Slice(f32 []float32) []uint16 { return bf16kernel.BF16FromF32Slice(f32) }
 func BF16ToF32Slice(bf16 []uint16) []float32  { return bf16kernel.BF16ToF32Slice(bf16) }
-func BF16SlicePtr(s []uint16) unsafe.Pointer  { return bf16kernel.BF16SlicePtr(s) }
+
+// BF16ToF32SliceInto widens src (BF16) into dst (F32) without allocating; see
+// quant/bf16. Used to materialize mmap'd weights into scratch for F32 kernels.
+func BF16ToF32SliceInto(src []uint16, dst []float32) { bf16kernel.BF16ToF32SliceInto(src, dst) }
+func BF16SlicePtr(s []uint16) unsafe.Pointer         { return bf16kernel.BF16SlicePtr(s) }
