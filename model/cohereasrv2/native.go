@@ -96,6 +96,11 @@ func (m *Model) Transcribe(pcm []float32, opts *Options) (string, Stats, error) 
 		return "", st, fmt.Errorf("cohereasrv2: empty audio input")
 	}
 	processed, n := 0, len(pcm)
+	// total is the original sample count. The loop must run until processed
+	// reaches it; comparing processed against the shrinking remainder n instead
+	// would stop at ~half the audio (processed grows while n shrinks, so they
+	// cross at the midpoint) — that silently truncated every multi-chunk input.
+	total := n
 	for {
 		count := n
 		if count > limit {
@@ -157,7 +162,7 @@ func (m *Model) Transcribe(pcm []float32, opts *Options) (string, Stats, error) 
 			st.DecodeMS += float64(time.Since(decodeBegin).Microseconds()) / 1000
 		}
 		processed += count
-		if processed >= n {
+		if processed >= total {
 			break
 		}
 		pcm = pcm[count:]

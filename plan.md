@@ -1619,3 +1619,31 @@ slices, bit-identical) with a finer per-worker floor (`whoConv2DMinChan=4`). Joi
 so a fused conv kernel is the remaining lever, not worker count (4 fast cores were
 *slower* than 8 mixed). For a full episode the join scales with length (~200 voice
 windows) and is the dominant who cost.
+
+### Cohere Transcribe multi-chunk truncation bug — fixed (2026-12-19)
+
+Found running the full ~103-min ATP episode through `diarize-transcribe`: the
+output stopped at 51:49 mid-sentence (a 7-min test clip stopped at 4:12), and
+`speakerCount` didn't match the segments. Root cause is `Transcribe`'s segment
+loop (`native.go`):
+
+```go
+processed += count
+if processed >= n { break }   // n is the REMAINING count, decremented each turn
+pcm = pcm[count:]; n -= count
+```
+
+`processed` (cumulative) grows while `n` (remaining) shrinks, so they cross at
+the **midpoint** and the loop breaks after ~half the audio. It only ever worked
+for single-chunk input (≤ 35 s), where `processed == n == total` on the first
+chunk — which is why every parity fixture (all ≤ 35 s; atp-c* are 55 s = 2
+chunks, also fine) passed and the defect went unnoticed. **Any recording over
+~105 s (3+ chunks) was silently truncated to ~50–60%.**
+
+Fix: terminate against the fixed original length (`total := n; if processed >=
+total`). Single-chunk behaviour is provably identical (`total == n`). Added
+`TestTranscribeProcessesAllChunks` — 180 s of silence (the per-chunk sound check
+skips inference, so a zero-value Model suffices) asserts all 6 chunks are counted;
+the bug gave 4. Parity **8/8**; the 3-min clip now covers the full 179.97 s.
+The who long-form path was never affected (it chunked correctly); this is purely
+the ASR side.

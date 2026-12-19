@@ -31,6 +31,7 @@ func TestZZSegmentation(t *testing.T) {
 		window = limit / 2
 	}
 	processed, n := 0, len(pcm)
+	total := n
 	buf := pcm
 	seg := 0
 	for {
@@ -64,7 +65,7 @@ func TestZZSegmentation(t *testing.T) {
 			t.Logf("seg=%d count=%d (skipped: sound=%v)", seg, count, sound)
 		}
 		processed += count
-		if processed >= n {
+		if processed >= total {
 			break
 		}
 		buf = buf[count:]
