@@ -1647,3 +1647,60 @@ skips inference, so a zero-value Model suffices) asserts all 6 chunks are counte
 the bug gave 4. Parity **8/8**; the 3-min clip now covers the full 179.97 s.
 The who long-form path was never affected (it chunked correctly); this is purely
 the ASR side.
+
+## Cohere encoder weights as zero-copy BF16 mmap views — active RAM 15.5 GB → 2.0 GB (2026-12-19)
+
+User constraint: "the lowest possible ACTIVE (anonymous, non-reclaimable) RAM
+footprint." The Cohere encoder's ~576 GEMM weight matrices (1.97 B params) were
+widened to F32 on the heap at load (~8.5 GB) and prepacked into resident panels
+(~7 GB), pinning ~15.5 GB of anonymous memory for the model's lifetime; peak RSS
+on a 3-min clip measured 18.2 GB.
+
+**Fix (commit 1c712b2f):** retain those weights as zero-copy BF16 views into the
+still-mmap'd safetensors checkpoint. `loader/safetensors` `GetRaw` returns bytes
+borrowed from the mapping (no allocation); `getBF16View` reinterprets them as
+`[]uint16` via `unsafe.Slice` (BF16 is little-endian, identical to the native
+uint16 layout). The mapping's ~4 GB of pages are reclaimable file cache, not
+anonymous heap. Per GEMM call a new `gemmRowsPBf16` widens BF16→F32 into a
+reusable ~40 MB scratch (`sc.wF`), prepacks into `sc.wP`, and dispatches to the
+same packed-parallel kernel the F32 path used. Numerics are **bit-identical by
+construction** — BF16→F32 widening is lossless and neither the accumulation order
+nor the kernel changes (`TestZZBF16ViewBitIdentity`: 4.9 M elements identical).
+The early `source.Close()` in `Load` is reversed (the mapping must outlive the
+model); `pack.go` no longer prepacks encoder layers (bridge/cross/pre/timing
+still do).
+
+Measured on a 3-min clip (clean process, 8 pinned cores):
+
+| metric | before | after | reduction |
+|---|---|---|---|
+| active (RssAnon) peak | ~15.5 GB | **2.0 GB** | **7.6×** |
+| peak RSS (VmHWM) | 18.2 GB | **6.0 GB** | **3×** |
+| heap after Load | 15.9 GB | 0.87 GB | 18× |
+| end-to-end (3-min) | 249 s | 281 s | ~13% slower |
+
+The ~10–13% speed cost is the per-call widen+prepack materialization (the widen
+is scalar Go); a modest price for 7.6× less active RAM. Follow-up levers if ever
+needed: parallelize the widen across workers, or double-buffer materialization
+behind the compute-bound GEMM. Parity **8/8**, `TestDecoderSequences` 35/35.
+
+### Rejected lever: BF16-input batched GEMM kernel (measured, 8–9× slower)
+
+The obvious alternative — feeding native BF16 weights straight to a GEMM kernel
+(no widening) — was benchmarked and **rejected** (`zz_bf16gemm_test.go`, gated
+behind `SIMD_BF16_GEMM_TEST`). `GemmRowsBF16Parallel` (already exists, used by
+`model/mosstranscribe`) is a per-element dot loop, not a blocked GEMM:
+
+| encoder shape (batch×rows×cols) | F32 prepacked | BF16 `GemmRowsBF16Parallel` | ratio |
+|---|---|---|---|
+| 438×3840×1280 (FFN gate/up) | 17.5 ms | 153.5 ms | 8.8× slower |
+| 438×1280×3840 (FFN down) | 18.0 ms | 151.9 ms | 8.4× slower |
+| 438×1280×1280 (attention) | 5.5 ms | 51.3 ms | 9.3× slower |
+| 64×1280×1280 | 0.9 ms | 7.6 ms | 8.4× slower |
+
+Numerics are fine (`maxAbs/maxOut` ≈ 1.5–2.8e-6, pure F32 rounding) — **speed is
+the killer.** Encoder GEMM is compute-bound (~250 FLOP/byte arithmetic intensity,
+far above the ~12 balance point), so halving weight traffic cannot compensate for
+the missing blocking. Same trap as MR=6 / gebp reblocking: do not hand-write a
+blocked BF16 kernel. The widen-then-prepack approach above gets the memory win
+while keeping the fast F32 kernel.
