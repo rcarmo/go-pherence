@@ -88,13 +88,45 @@ the kernel driver.
    CPU SIMD oracle. The 63-module validation result only proves SPIR-V
    well-formedness, not numerical equivalence after Valhall lowering.
 
-## Next concrete experiments (not yet done)
+## Lightweight ABI probe results (2026-12-19)
 
-- Add a small checker that records per-module capability/op histograms and
-  `spirv-val` status into a report, so shader drift is visible.
+A throwaway `spirv-dis` text parser under the project scratch directory
+extracted descriptors, push-constant struct sizes, workgroup memory and barrier
+counts from all 63 top-level modules. No Mesa build or GPU execution was
+involved. Results:
+
+- **All 63 modules have descriptor bindings**, always `set=0`, with 2–8 bindings
+  per kernel (`StorageBuffer` or `Uniform`); binding names come from the buffer
+  block struct, e.g. `X:x`, `W:weight`, `Out:out_data`.
+- **Push-constant sizes are small**: 4, 8, 12, 16, 20, 24, 28, 36 or 40 bytes
+  (max 40). A shim's push ABI can be a fixed <=40-byte blob.
+- **Two workgroup geometries only**: `256×1×1` (47 modules) and `16×16×1`
+  (16 modules). A shim can start with just these two dispatch shapes.
+- **24 modules use workgroup memory**, from 1,024 up to 27,200 bytes; 39 use
+  none. All 24 also contain `OpControlBarrier` (2, 3, 5, 6 or 8 barriers).
+  These are the reduction/attention kernels that need careful shared-memory and
+  barrier emission; the other 39 are simpler.
+- **53 distinct full ABI shapes** exist across the 63 modules, so a generic
+  descriptor parser is not worthwhile for a first shim: freeze one kernel's
+  binding/push layout first, as previously proposed.
+- A conservative `spirv-opt --ccp --eliminate-dead-branches
+  --eliminate-dead-code-aggressive --merge-blocks --simplify-instructions` pass
+  on `rms_norm_f32.spv` kept the module valid for `vulkan1.3` and removed only
+  10 structural ops (210 → 200), mostly labels/branches. This suggests the
+  stored modules are already close to a minimal form; a shim's SPIR-V frontend
+  will see the loop/reduction structure essentially as written in GLSL.
+
+A standalone Mesa build was attempted and **stopped** before completion on
+user instruction; no Mesa source, build directory or object files were kept.
+The NIR/Valhall compile path below therefore remains untested here.
+
+## Remaining concrete experiments
+
+- Make the ABI probe permanent as a repository test/checker so shader drift is
+  visible (the run above was ad hoc and its scratch output was deleted).
 - Build a standalone `spirv_to_nir` probe against Mesa source for one small
   kernel (`rms_norm_f32.spv`) with panfrost `nir_options`; dump NIR and list any
-  unsupported op or intrinsic.
+  unsupported op or intrinsic. Do this in a disk-backed build tree, not `/tmp`.
 - Cross-compile that NIR through `bifrost_compile`/Valhall ISA and disassemble
   the result; compare register pressure and instruction count with the GLSL
   source's obvious loop structure.
