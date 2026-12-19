@@ -168,55 +168,63 @@ func (ex *executor) opConv(n *nodeSpec) error {
 		KH, KW := ks[0], ks[1]
 		padH, padW := padBegin[0], padBegin[1]
 		for nn := 0; nn < NN; nn++ {
-			for m := 0; m < M; m++ {
-				inBase := (m / Mg) * Cg
-				outBase := nn*outStrides[0] + m*outStrides[1]
-				if bias != nil {
-					bv := bias[m]
-					for op := 0; op < OH*OW; op++ {
-						out[outBase+op] = bv
+			// Output channels are independent: channel m writes only the disjoint
+			// slice out[nn*outStrides[0]+m*outStrides[1] : +OH*OW], so the channel
+			// loop parallelizes bit-identically across workers, exactly as the 1-D
+			// path above. The voice ResNet's 3x3 convs are 2-D and dominate the
+			// voice-embedding graph, so this is what keeps the join from running
+			// single-threaded.
+			parallelChunks(M, whoConv2DMinChan, func(mLo, mHi int) {
+				for m := mLo; m < mHi; m++ {
+					inBase := (m / Mg) * Cg
+					outBase := nn*outStrides[0] + m*outStrides[1]
+					if bias != nil {
+						bv := bias[m]
+						for op := 0; op < OH*OW; op++ {
+							out[outBase+op] = bv
+						}
 					}
-				}
-				for c := 0; c < Cg; c++ {
-					xChanBase := nn*xStrides[0] + (inBase+c)*xStrides[1]
-					wBase := m*wStrides[0] + c*wStrides[1]
-					for ki := 0; ki < KH; ki++ {
-						iiOff := ki - padH
-						wRow := wBase + ki*kStrides[0]
-						for kj := 0; kj < KW; kj++ {
-							wv := w.f32[wRow+kj*kStrides[1]]
-							jLo := padW - kj
-							if jLo < 0 {
-								jLo = 0
-							}
-							jHi := W + padW - kj
-							if jHi > OW {
-								jHi = OW
-							}
-							for i := 0; i < OH; i++ {
-								ii := i + iiOff
-								if ii < 0 || ii >= H {
-									continue
+					for c := 0; c < Cg; c++ {
+						xChanBase := nn*xStrides[0] + (inBase+c)*xStrides[1]
+						wBase := m*wStrides[0] + c*wStrides[1]
+						for ki := 0; ki < KH; ki++ {
+							iiOff := ki - padH
+							wRow := wBase + ki*kStrides[0]
+							for kj := 0; kj < KW; kj++ {
+								wv := w.f32[wRow+kj*kStrides[1]]
+								jLo := padW - kj
+								if jLo < 0 {
+									jLo = 0
 								}
-								xRow := xChanBase + ii*xStrides[2]
-								outRow := outBase + i*outStrides[2]
-								// out[j] += wv * x[j+(kj-padW)] through the shared
-								// SIMD scale-add kernel. dst aliases a, which is safe:
-								// every element is read before it is written, both in
-								// the NEON loop (load→FMA→store per chunk) and the
-								// scalar fallback.
-								off := kj - padW
-								outSeg := out[outRow+jLo : outRow+jHi]
-								if !simd.VecScaleAddTo(outSeg, outSeg, x.f32[xRow+jLo+off:xRow+jHi+off], wv) {
-									for j := jLo; j < jHi; j++ {
-										out[outRow+j] += x.f32[xRow+j+off] * wv
+								jHi := W + padW - kj
+								if jHi > OW {
+									jHi = OW
+								}
+								for i := 0; i < OH; i++ {
+									ii := i + iiOff
+									if ii < 0 || ii >= H {
+										continue
+									}
+									xRow := xChanBase + ii*xStrides[2]
+									outRow := outBase + i*outStrides[2]
+									// out[j] += wv * x[j+(kj-padW)] through the shared
+									// SIMD scale-add kernel. dst aliases a, which is safe:
+									// every element is read before it is written, both in
+									// the NEON loop (load→FMA→store per chunk) and the
+									// scalar fallback.
+									off := kj - padW
+									outSeg := out[outRow+jLo : outRow+jHi]
+									if !simd.VecScaleAddTo(outSeg, outSeg, x.f32[xRow+jLo+off:xRow+jHi+off], wv) {
+										for j := jLo; j < jHi; j++ {
+											out[outRow+j] += x.f32[xRow+j+off] * wv
+										}
 									}
 								}
 							}
 						}
 					}
 				}
-			}
+			})
 		}
 		ex.set(n, f32Value(outShape, out))
 		return nil

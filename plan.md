@@ -1581,3 +1581,41 @@ queries 1.04×, **Diarize total 2446 → 2045 ms (1.20×)**. Bit-identical (5/5 
 IDENTICAL vs stashed build), full who suite green (54.6 s), `/tmp/parity_check.sh`
 **8/8 PASS**, amd64 cross-build OK, CLI re-validated. `zz_encprof_test.go` committed
 as the encoder-isolation profiler.
+
+### Arbitrary-length audio: chunking + 300 s window + voice join (2026-12-19)
+
+`who.Diarize` hard-failed above 60 s (`frames > 6000`). Now one
+`diarize-transcribe` binary handles recordings of any length — a full ~103-min
+episode runs end to end.
+
+**Design (mirrors the released trunk / desert-ant reference):** `cutPieces` slices
+the recording into pieces of ≤ the longest window's frames (last short);
+`windowForFrames` picks the shortest traced window holding a piece (6000 for ≤60 s,
+else 30000). The 23-band encoder mel is computed **once for the whole recording**
+(shared recording-wide mean removal), then sliced and last-frame-padded per piece
+(`slicePieceMel`). `queries_30000` consumes the encoder frames split into
+`frames_0`/`frames_1` (16380/13620) and its `masks_0`/`masks_1` are rejoined per
+query (`joinMaskChunks`). For >1 piece a **voice join** (`joinLanes`) pools each
+lane's trunk columns over the frames it speaks **alone** (`voice_3256`, ≥half of
+each 8-mel-frame column solo), embeds them (mean ⊕ unbiased std → `embedW`/
+`embedB`, L2-normalised), **average-linkage clusters** at cosine 0.65 (Lance-
+Williams), folds voiceless lanes to the temporally-nearest voiced one, renumbers
+by first appearance, and `linkerJoined` merges same-speaker turns that touch across
+a piece edge. This re-enables the already-loaded-but-unused `voiceBank`,
+`voice.embed.*` and the `voice_3256` graph.
+
+**Parity:** the ≤60 s path is **byte-identical** — long30.wav turn JSON matches the
+committed build exactly (A/B via git stash), and `/tmp/parity_check.sh` is **8/8**
+(atp-c1..c4 are 55 s, single-piece). The 30000 window + join are new code paths,
+validated on 3-min (1 piece) and 7-min (2 pieces) clips: 2 speakers, consistent
+numbering across the 300 s boundary.
+
+**Conv parallelism fix:** the 2-D conv fast path (the voice ResNet's 3×3 convs) had
+a **serial** output-channel loop while the 1-D path (encoder) was already parallel
+— the voice net ran single-threaded. Parallelised it over output channels (disjoint
+slices, bit-identical) with a finer per-worker floor (`whoConv2DMinChan=4`). Join
+353 → 157 s on the 7-min clip (**2.26×**); the residual is kernel-bound (~42 ns per
+`VecScaleAddTo` call on the short OW=10–80 rows — call overhead ≈3× the compute),
+so a fused conv kernel is the remaining lever, not worker count (4 fast cores were
+*slower* than 8 mixed). For a full episode the join scales with length (~200 voice
+windows) and is the dominant who cost.

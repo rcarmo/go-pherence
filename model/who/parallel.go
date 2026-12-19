@@ -16,6 +16,13 @@ const maxWhoWorkers = 8
 // goroutine spawn overhead stays below the compute it saves on small convs.
 const whoConvMinChan = 16
 
+// whoConv2DMinChan is the 2-D conv's per-worker channel floor. The 2-D convs
+// (the voice ResNet, whose stages run 32-256 channels over a large spatial
+// grid) carry far more work per output channel than the encoder's 1-D convs,
+// and its first stage has only 32 of them; a finer floor keeps all workers
+// busy there instead of leaving the biggest stage on two.
+const whoConv2DMinChan = 4
+
 // MatMul (NN) routing thresholds. The graph's attention matmuls are batched
 // (nb = heads) and mostly activation x activation, so they run the naive 1x16
 // SgemmNN kernel unless a shape justifies a better path. These gates pick that
