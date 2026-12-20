@@ -10,15 +10,21 @@ import (
 // It is intentionally conservative: Go fallback paths remain valid when a feature
 // is unavailable at runtime, even on an architecture with assembly files present.
 type Capabilities struct {
-	Arch          string
-	HasAVX2       bool
-	HasFMA        bool
-	HasF16C       bool
-	HasNEON       bool
-	HasRVV        bool
-	HasVec        bool
-	HasDot        bool
-	HasSGEMM      bool
+	Arch       string
+	HasAVX2    bool
+	HasFMA     bool
+	HasF16C    bool
+	HasNEON    bool
+	HasSVE2    bool
+	HasI8MM    bool
+	HasASIMDDP bool
+	HasRVV     bool
+	HasVec     bool
+	HasDot     bool
+	HasSGEMM   bool
+	// HasBF16 reports BF16 support through the NEON/F32 emulation path on
+	// arm64. It does NOT imply native HWCAP2_BF16 (bfmmla/bfmlal); native
+	// BF16 detection lands with the SVE BF16 kernels (plan.md item B2).
 	HasBF16       bool
 	HasPack       bool
 	HasRoPE       bool
@@ -50,6 +56,9 @@ func RuntimeCapabilities() Capabilities {
 		c.HasActivation = hasActivationAsm && c.HasVec
 	case "arm64":
 		c.HasNEON = cpu.ARM64.HasASIMD
+		c.HasSVE2 = cpu.ARM64.HasSVE2
+		c.HasI8MM = cpu.ARM64.HasI8MM
+		c.HasASIMDDP = cpu.ARM64.HasASIMDDP
 		c.HasVec = c.HasNEON
 		c.HasDot = c.HasNEON
 		c.HasSGEMM = c.HasNEON && hasSgemmAsm

@@ -31,4 +31,58 @@ All low-priority; pursue only if a measurement shows the need.
       44–101 GF/s for the prepacked GEBP path) — only if attend ever matters again
       at scale.
 - [ ] **`capabilities.go` SVE reporting** — the Go toolchain emits baseline A64
-      only; SVE/SVE2/i8mm/SVEBF16 are unused.
+      only; SVE/SVE2/i8mm/SVEBF16 are unused. (Being productionized below as A3.)
+
+### ARMv9 / SVE2 acceleration — A/B split
+
+The CIX P1 (Cortex-X4/A720, Mali-G720) exposes SVE2 + I8MM + BF16, but the Go
+toolchain (1.27.4) emits baseline A64 only: SVE assembly is gated behind
+`GOEXPERIMENT=simd` (verified — `cmd/asm/internal/asm/endtoend_test.go` skips the
+SVE encoder tests without it, and `cmd/go/internal/cfg` emits the
+`goexperiment.simd` build tag only when the experiment is on), and Go's arm64
+assembler has **no** NEON integer dot/matrix ops (`SDOT`/`UMMLA`/`BFMMLA` exist
+only as SVE `Z`-forms). Real ARMv9 acceleration is therefore only possible behind
+`GOEXPERIMENT=simd`, with a scalar/NEON fallback for default builds. A throwaway
+probe proved a working SVE2 `ZSDOT` int8×int8 dot at ~2.8–3.5× scalar on this host;
+this section productionizes that and extends it.
+
+**Ground rules:** every SVE kernel lives in a `//go:build arm64 &&
+goexperiment.simd` file with a `//go:build arm64 && !goexperiment.simd` (and
+`!arm64`) scalar fallback; each is runtime-gated on `cpu.ARM64.HasSVE2` and must
+be bit-parity with the scalar reference on released fixtures before it may become a
+default. Default builds (no experiment) must be byte-for-byte unaffected.
+
+**Agent A (this session) — foundation + integer kernel + CPU detection**
+
+- [x] **A1 — SVE gating infrastructure** in `backends/simd/runtime`: the reusable
+      `goexperiment.simd` build-tag split + runtime `HasSVE2` gate + scalar fallback
+      pattern, so every later SVE kernel plugs into one dispatch shape. (Landed:
+      `q8dot_i8i8{,_sve,_off}.go` + `q8dot_i8i8_sve_arm64.s`; default builds stay
+      byte-identical to the scalar reference.)
+- [x] **A2 — SVE2 int8×int8 `ZSDOT` kernel** (`DotI8I8`): productionized the probe
+      (predicated `ZLD1B` tail, `PWHILELT`, `RDVL`-stepped loop) with parity tests
+      across sizes/tails/overflow and a benchmark vs scalar; removed
+      `internal/sveprobe_tmp`. Measured ~2.1× (n=256) → ~6.5× (n=4096) vs scalar,
+      0 allocs/op, bit-identical including int32 overflow.
+- [x] **A3 — HWCAP/CPU detection** in `capabilities.go`: `Capabilities` now reports
+      `HasSVE2`/`HasI8MM`/`HasASIMDDP` (from x/sys; all true on this host) and
+      documents that `HasBF16` is the emulated NEON/F32 path, not native BF16.
+      Closes the SVE reporting lever above. Native BF16 (`HWCAP2_BF16`) detection
+      moves to B2, where the BF16 kernel needs it.
+
+**Agent B — floating-point kernels + integration + calibration** (depends on A1)
+
+- [ ] **B1 — SVE2 int8×f32 widening kernel** (`DotI8F32`): `ZSCVTF`/`ZSSHLL` widen
+      + `ZFMLA`, bit-parity with `dotI8F32Scalar`; accelerates the diffusiongemma
+      Q8 experts (currently scalar on arm64).
+- [ ] **B2 — SVE2 F32/BF16 GEMM/GEMV** for the Cohere encoder/decoder hot path
+      (`ZFMMLA`/`ZBFMLA`) — the largest potential win; needs the HWCAP gate from A3.
+      Includes **native BF16 detection** (parse `AT_HWCAP2`/`HWCAP2_BF16`; x/sys
+      does not expose arm64 BF16) so `bfmmla`/`bfmlal` are only used on capable
+      hardware.
+- [ ] **B3 — Consumer wiring**: `DotQ8_0Q8_0` (loader/gguf), `DotI8F32`
+      (diffusiongemma), `SgemmNTQ8_0To` (omnivoice) dispatch to the SVE kernels when
+      available, else current paths.
+- [ ] **B4 — Calibration + build matrix**: end-to-end vs the C reference, a
+      `GOEXPERIMENT=simd` on/off test matrix, and docs (backend-selection + a
+      validation note). No SVE path becomes default until parity + calibration pass.
