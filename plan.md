@@ -72,17 +72,23 @@ default. Default builds (no experiment) must be byte-for-byte unaffected.
 
 **Agent B — floating-point kernels + integration + calibration** (depends on A1)
 
-- [ ] **B1 — SVE2 int8×f32 widening kernel** (`DotI8F32`): `ZSCVTF`/`ZSSHLL` widen
-      + `ZFMLA`, bit-parity with `dotI8F32Scalar`; accelerates the diffusiongemma
-      Q8 experts (currently scalar on arm64).
-- [ ] **B2 — SVE2 F32/BF16 GEMM/GEMV** for the Cohere encoder/decoder hot path
-      (`ZFMMLA`/`ZBFMLA`) — the largest potential win; needs the HWCAP gate from A3.
-      Includes **native BF16 detection** (parse `AT_HWCAP2`/`HWCAP2_BF16`; x/sys
-      does not expose arm64 BF16) so `bfmmla`/`bfmlal` are only used on capable
-      hardware.
-- [ ] **B3 — Consumer wiring**: `DotQ8_0Q8_0` (loader/gguf), `DotI8F32`
-      (diffusiongemma), `SgemmNTQ8_0To` (omnivoice) dispatch to the SVE kernels when
-      available, else current paths.
+- [x] **B1 — int8×f32 dot kernel** (`DotI8F32`): landed as a **NEON** kernel in the
+      default arm64 build (`q8dot_arm64.s`: SSHLL+SCVTF widen, VFMLA accumulate — Go's
+      plan9 VFMLA is destination-last, `VFMLA A,B,C` assembles to `C += A*B`). Parity
+      with `dotI8F32Scalar` within the 1e-5 tolerance amd64 already carries; ~3.1–3.5×
+      scalar (n=256/2048/12288). Re-scoped from SVE2 after measuring SVE VL=128 on this
+      host (= NEON width, break-even) and finding Go's SVE assembler cannot express the
+      byte→f32 widening. **Deviation:** the default arm64 build now runs NEON for
+      `DotI8F32` (≤1e-5 vs scalar, matching amd64) rather than staying byte-identical.
+- [x] ~~**B2 — SVE2 F32/BF16 GEMM/GEMV** (`ZFMMLA`/`ZBFMLA`)~~ — **DROPPED**: SVE VL
+      measured at 128 bits on this host, equal to the existing NEON width, so an SVE
+      GEMM is break-even at best and not worth the `GOEXPERIMENT=simd` gating. The
+      native-BF16 (`HWCAP2_BF16`) detection sketched here is moot without an SVE/BF16
+      kernel; revisit only if a wider-SVE toolchain or a real BF16 GEMM ever lands.
+- [ ] **B3 — Consumer wiring**: `DotQ8_0Q8_0` (loader/gguf), `SgemmNTQ8_0To`
+      (omnivoice) dispatch to SVE kernels when available, else current paths.
+      (`DotI8F32` / diffusiongemma is already accelerated by B1's NEON kernel via the
+      existing `q8dot` dispatch — no SVE wiring needed there.)
 - [ ] **B4 — Calibration + build matrix**: end-to-end vs the C reference, a
       `GOEXPERIMENT=simd` on/off test matrix, and docs (backend-selection + a
       validation note). No SVE path becomes default until parity + calibration pass.
