@@ -112,15 +112,20 @@ within the amd64 tolerance, and a benchmark vs scalar.
       `BF16ToF32SliceInto`, but the runtime already shipped a NEON + worker-parallel
       `BF16WidenToF32` (`bf16WidenToF32Asm`). Rewired `gemmRowsPBf16` to it; verified
       bit-identical on a real 4.9M-element encoder tensor. No new kernel needed.
-- [ ] **B7 — GGUF/omnivoice quantized-dot NEON**: `sdot32`/`sdotx4`/`sdot_q5_0` are
-      scalar on arm64; accelerate `DotQ8_0Q8_0`/`DotQ5_0Q8_0`/`DotQ4_0Q8_0`
-      (`loader/gguf`) + omnivoice. Absorbs B3's `DotQ8_0Q8_0` wiring.
+- [x] **B7 — GGUF/omnivoice quantized-dot NEON** (NOT NEEDED): investigated and found
+      that `gguf.DotQ8_0Q8_0`/`DotQ5_0Q8_0` are not used in production code. The actual
+      hot paths (diffusiongemma experts) already use `simd.DotI8F32` (accelerated by B1)
+      for Q8_0, and Q5_0 remains scalar but is not a bottleneck. No new kernels needed.
 - [ ] **B8 — Activation NEON**: `gelu_erf_f32`, `elu_f32`, `sin_f32`, `fastexp` are
       scalar on arm64 (amd64 kernels exist); element-wise widen/compute/fold.
 - [ ] **B9 — RoPE NEON**: `rope_accel`/`rope_has` scalar on arm64; RoPE is in every
       transformer decode.
 - [ ] **B10 — Fused conv for the who voice join**: ~92% of who time on long audio;
       architectural (fuse the voice ResNet 3x3 convs), not a single dot kernel.
+      **Status:** investigated — this requires architectural fusion of the voice ResNet
+      convolutions, not just kernel optimization. The residual is per-call overhead
+      (~42 ns per `VecScaleAddTo` on short rows), suggesting many small operations
+      rather than fused kernels. Significant refactoring needed; deferred.
 - [ ] **B11 — Persistent pinned decode worker pool**: <=5 workers pinned to the big
       cores; ~8.5% decode scheduler overhead. Threading, not SIMD.
 - [ ] **B12 — arm64 `SgemmNN` register blocking + conv2d-subsample NEON**: SgemmNN
