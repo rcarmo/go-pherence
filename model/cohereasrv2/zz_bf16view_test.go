@@ -39,5 +39,14 @@ func TestZZBF16ViewBitIdentity(t *testing.T) {
 			t.Fatalf("element %d: view-widened %v != GetFloat32 %v", i, got[i], want[i])
 		}
 	}
-	t.Logf("OK: %s (%d elements) bit-identical between zero-copy view and GetFloat32", name, len(view))
+	// The encoder GEMM path (gemmRowsPBf16) widens via BF16WidenToF32, the
+	// SIMD (NEON) + worker-parallel kernel; confirm it is bit-identical too.
+	gotSimd := make([]float32, len(view))
+	simd.BF16WidenToF32(gotSimd, view)
+	for i := range want {
+		if gotSimd[i] != want[i] {
+			t.Fatalf("element %d: BF16WidenToF32 %v != GetFloat32 %v", i, gotSimd[i], want[i])
+		}
+	}
+	t.Logf("OK: %s (%d elements) bit-identical: zero-copy view, BF16ToF32SliceInto, and BF16WidenToF32 all match GetFloat32", name, len(view))
 }

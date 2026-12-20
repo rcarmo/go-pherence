@@ -485,7 +485,10 @@ func gemmRowsP(out, x, w, p []float32, batch, rows, cols int) {
 func gemmRowsPBf16(out, x []float32, w []uint16, sc *encoderScratch, batch, rows, cols int) {
 	n := rows * cols
 	wF := sc.wF[:n]
-	simd.BF16ToF32SliceInto(w[:n], wF)
+	// BF16WidenToF32 is the SIMD (NEON bf16WidenToF32Asm) + worker-parallel
+	// path; BF16->F32 widening is lossless so this is bit-identical to the
+	// scalar BF16ToF32SliceInto, just much faster on large weight matrices.
+	simd.BF16WidenToF32(wF, w[:n])
 	var wP []float32
 	if batch >= 16 && rows >= 256 && cols >= 256 && simd.HasSgemmAsm {
 		wP = sc.wP[:n]

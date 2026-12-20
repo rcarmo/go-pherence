@@ -92,3 +92,35 @@ default. Default builds (no experiment) must be byte-for-byte unaffected.
 - [ ] **B4 — Calibration + build matrix**: end-to-end vs the C reference, a
       `GOEXPERIMENT=simd` on/off test matrix, and docs (backend-selection + a
       validation note). No SVE path becomes default until parity + calibration pass.
+
+**Agent B — NEON kernel backlog (hot paths still scalar on arm64)**
+
+B1 landed the `DotI8F32` NEON kernel; these extend the same approach to the
+remaining scalar-on-arm64 operations. The B1 findings apply to all of them: Go's
+plan9 VFMLA is destination-last (`VFMLA A,B,C` assembles to `C += A*B`), SSHLL /
+SCVTF need raw WORD encodings (cross-checked against GNU as 2.44), `.s` files
+need a trailing newline, and gofmt must never be run on `.s`. Each kernel lives
+in `backends/simd` with platform-tagged dispatch, a scalar fallback, parity
+within the amd64 tolerance, and a benchmark vs scalar.
+
+- [ ] **B5 — `q4dot`/`DotU4F32*` NEON**: diffusiongemma Q4 experts are scalar on
+      arm64 (`HasDotU4F32SIMD=false`). Nibble-unpack -> widen -> VFMLA, mirroring
+      B1's `q8dot_arm64` in the same dispatch family.
+- [x] **B6 — Cohere BF16 widen -> SIMD** (DONE): the encoder called the *scalar*
+      `BF16ToF32SliceInto`, but the runtime already shipped a NEON + worker-parallel
+      `BF16WidenToF32` (`bf16WidenToF32Asm`). Rewired `gemmRowsPBf16` to it; verified
+      bit-identical on a real 4.9M-element encoder tensor. No new kernel needed.
+- [ ] **B7 — GGUF/omnivoice quantized-dot NEON**: `sdot32`/`sdotx4`/`sdot_q5_0` are
+      scalar on arm64; accelerate `DotQ8_0Q8_0`/`DotQ5_0Q8_0`/`DotQ4_0Q8_0`
+      (`loader/gguf`) + omnivoice. Absorbs B3's `DotQ8_0Q8_0` wiring.
+- [ ] **B8 — Activation NEON**: `gelu_erf_f32`, `elu_f32`, `sin_f32`, `fastexp` are
+      scalar on arm64 (amd64 kernels exist); element-wise widen/compute/fold.
+- [ ] **B9 — RoPE NEON**: `rope_accel`/`rope_has` scalar on arm64; RoPE is in every
+      transformer decode.
+- [ ] **B10 — Fused conv for the who voice join**: ~92% of who time on long audio;
+      architectural (fuse the voice ResNet 3x3 convs), not a single dot kernel.
+- [ ] **B11 — Persistent pinned decode worker pool**: <=5 workers pinned to the big
+      cores; ~8.5% decode scheduler overhead. Threading, not SIMD.
+- [ ] **B12 — arm64 `SgemmNN` register blocking + conv2d-subsample NEON**: SgemmNN
+      ~11.7 GF/s vs 44-101 for prepacked GEBP (only if attend matters); conv2d
+      subsample <1% of encoder.
