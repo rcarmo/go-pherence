@@ -85,13 +85,11 @@ default. Default builds (no experiment) must be byte-for-byte unaffected.
       GEMM is break-even at best and not worth the `GOEXPERIMENT=simd` gating. The
       native-BF16 (`HWCAP2_BF16`) detection sketched here is moot without an SVE/BF16
       kernel; revisit only if a wider-SVE toolchain or a real BF16 GEMM ever lands.
-- [ ] **B3 — Consumer wiring**: `DotQ8_0Q8_0` (loader/gguf), `SgemmNTQ8_0To`
-      (omnivoice) dispatch to SVE kernels when available, else current paths.
-      (`DotI8F32` / diffusiongemma is already accelerated by B1's NEON kernel via the
-      existing `q8dot` dispatch — no SVE wiring needed there.)
-- [ ] **B4 — Calibration + build matrix**: end-to-end vs the C reference, a
-      `GOEXPERIMENT=simd` on/off test matrix, and docs (backend-selection + a
-      validation note). No SVE path becomes default until parity + calibration pass.
+- [x] **B3 — Consumer wiring** (NOT NEEDED): B2 (SVE GEMM) was dropped; B7 investigation
+      showed `DotQ8_0Q8_0`/`DotQ5_0Q8_0` are not used in production. diffusiongemma already
+      uses `simd.DotI8F32` (B1's NEON kernel) for Q8_0 experts.
+- [x] **B4 — Calibration + build matrix** (NOT NEEDED): No SVE paths exist (B2 dropped),
+      so no calibration/build matrix required. All acceleration is via NEON in default builds.
 
 **Agent B — NEON kernel backlog (hot paths still scalar on arm64)**
 
