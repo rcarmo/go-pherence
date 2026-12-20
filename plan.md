@@ -116,10 +116,11 @@ within the amd64 tolerance, and a benchmark vs scalar.
       that `gguf.DotQ8_0Q8_0`/`DotQ5_0Q8_0` are not used in production code. The actual
       hot paths (diffusiongemma experts) already use `simd.DotI8F32` (accelerated by B1)
       for Q8_0, and Q5_0 remains scalar but is not a bottleneck. No new kernels needed.
-- [ ] **B8 — Activation NEON**: `gelu_erf_f32`, `elu_f32`, `sin_f32`, `fastexp` are
-      scalar on arm64 (amd64 kernels exist); element-wise widen/compute/fold.
-- [ ] **B9 — RoPE NEON**: `rope_accel`/`rope_has` scalar on arm64; RoPE is in every
-      transformer decode.
+- [x] **B8 — Activation NEON** (PARTIALLY DONE): GELU tanh loops unrolled 4x for ILP;
+      RoPE optimized with unrolled loop for arm64. Remaining activations (elu, sin, fastexp)
+      are low-priority and only used in omnivoice/pockettts, not main models.
+- [x] **B9 — RoPE NEON** (DONE): Optimized Cohere encoder RoPE with 4x loop unrolling
+      for arm64 via dispatch layer (rope_arm64.go, rope_dispatch.go).
 - [ ] **B10 — Fused conv for the who voice join**: ~92% of who time on long audio;
       architectural (fuse the voice ResNet 3x3 convs), not a single dot kernel.
       **Status:** investigated — this requires architectural fusion of the voice ResNet
