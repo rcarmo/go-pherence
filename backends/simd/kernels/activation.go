@@ -59,14 +59,36 @@ func GELUTanh(dst, a []float32) {
 	if len(a) < n {
 		n = len(a)
 	}
-	for i := 0; i < n; i++ {
+	
+	// Unroll by 4 for better instruction-level parallelism
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		dst[i] = GELUTanhScalar(a[i])
+		dst[i+1] = GELUTanhScalar(a[i+1])
+		dst[i+2] = GELUTanhScalar(a[i+2])
+		dst[i+3] = GELUTanhScalar(a[i+3])
+	}
+	
+	// Handle remainder
+	for ; i < n; i++ {
 		dst[i] = GELUTanhScalar(a[i])
 	}
 }
 
 func GELUTanhMul(dst, a, b []float32) {
 	n := min3(len(dst), len(a), len(b))
-	for i := 0; i < n; i++ {
+	
+	// Unroll by 4 for better instruction-level parallelism
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		dst[i] = GELUTanhScalar(a[i]) * b[i]
+		dst[i+1] = GELUTanhScalar(a[i+1]) * b[i+1]
+		dst[i+2] = GELUTanhScalar(a[i+2]) * b[i+2]
+		dst[i+3] = GELUTanhScalar(a[i+3]) * b[i+3]
+	}
+	
+	// Handle remainder
+	for ; i < n; i++ {
 		dst[i] = GELUTanhScalar(a[i]) * b[i]
 	}
 }

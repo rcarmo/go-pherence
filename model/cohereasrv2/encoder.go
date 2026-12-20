@@ -713,7 +713,7 @@ func headNormRows(x, w []float32, rows, dim, heads, pos int, ropeT []float32) {
 				off := base + h*dim
 				rmsNormInto(x[off:off+dim], x[off:off+dim], w, rmsEps)
 				if ropeT != nil {
-					applyRoPEInPlaceT(x[off:off+dim], ropeT, pos+r, dim)
+					applyRoPEInPlaceTDispatch(x[off:off+dim], ropeT, pos+r, dim)
 				}
 			}
 		}
