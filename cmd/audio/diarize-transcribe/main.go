@@ -31,13 +31,15 @@ import (
 )
 
 type options struct {
-	whoDir     string
-	modelDir   string
-	audioPath  string
-	out        string
-	language   string
-	silent     bool
-	bf16Decode bool
+	whoDir        string
+	modelDir      string
+	audioPath     string
+	out           string
+	language      string
+	silent        bool
+	bf16Decode    bool
+	memCapGB      int // Memory cap in GB (0 = unlimited)
+	useChunked    bool // Use chunked processing mode
 }
 
 func main() {
@@ -61,6 +63,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&opts.language, "language", "auto", "Transcription language (code, name, or auto)")
 	fs.BoolVar(&opts.silent, "silent", false, "Suppress progress output on stderr")
 	fs.BoolVar(&opts.bf16Decode, "bf16-decode", true, "Run Cohere decode GEMVs on BF16 round-to-nearest weight copies (default on: ~1.27x faster decode than the C reference, transcript byte-identical on every fixture; -bf16-decode=false selects the exact F32 path)")
+	fs.IntVar(&opts.memCapGB, "mem-cap", 0, "Memory cap in GB for chunked processing (0 = unlimited, use with -chunked)")
+	fs.BoolVar(&opts.useChunked, "chunked", false, "Use memory-monitored adaptive chunked processing (recommended for long audio on memory-constrained systems)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -77,6 +81,63 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if rate != cohereasrv2.AudioSampleRate {
 		samples = audio.ResampleSinc(samples, rate, cohereasrv2.AudioSampleRate)
+	}
+
+	// Use chunked processing if requested or if memory cap is set
+	if opts.useChunked || opts.memCapGB > 0 {
+		memCap := opts.memCapGB
+		if memCap == 0 {
+			memCap = 4 // Default to 4GB if chunked but no cap specified
+		}
+		
+		processor := newChunkedProcessor(
+			opts.whoDir,
+			opts.modelDir,
+			opts.language,
+			opts.bf16Decode,
+			opts.silent,
+			memCap,
+		)
+		
+		diar, text, stats, words, err := processor.processAudio(context.Background(), samples, rate)
+		if err != nil {
+			return err
+		}
+		
+		if !opts.silent {
+			fmt.Fprintf(stderr, "diarized %d speakers / %d turns\n", diar.SpeakerCount, len(diar.Turns))
+			fmt.Fprintf(stderr, "transcribed %d tokens / %d segments\n", stats.Tokens, stats.Segments)
+		}
+		
+		segments := align(words, diar.Turns)
+		
+		outBase := opts.out
+		if outBase == "" {
+			outBase = strings.TrimSuffix(opts.audioPath, filepath.Ext(opts.audioPath))
+		}
+		vtt := renderVTT(segments)
+		if err := os.WriteFile(outBase+".vtt", []byte(vtt), 0o644); err != nil {
+			return fmt.Errorf("write vtt: %w", err)
+		}
+		doc := document{
+			File:         opts.audioPath,
+			Duration:     diar.Duration,
+			SpeakerCount: diar.SpeakerCount,
+			Text:         text,
+			Segments:     segments,
+			Words:        words,
+		}
+		b, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return fmt.Errorf("json: %w", err)
+		}
+		if err := os.WriteFile(outBase+".json", append(b, '\n'), 0o644); err != nil {
+			return fmt.Errorf("write json: %w", err)
+		}
+		if !opts.silent {
+			fmt.Fprintf(stderr, "wrote %s.vtt and %s.json\n", outBase, outBase)
+		}
+		return nil
 	}
 
 	whoModel, err := who.Load(opts.whoDir)
