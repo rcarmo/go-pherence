@@ -103,9 +103,11 @@ need a trailing newline, and gofmt must never be run on `.s`. Each kernel lives
 in `backends/simd` with platform-tagged dispatch, a scalar fallback, parity
 within the amd64 tolerance, and a benchmark vs scalar.
 
-- [ ] **B5 — `q4dot`/`DotU4F32*` NEON**: diffusiongemma Q4 experts are scalar on
-      arm64 (`HasDotU4F32SIMD=false`). Nibble-unpack -> widen -> VFMLA, mirroring
-      B1's `q8dot_arm64` in the same dispatch family.
+- [x] **B5 — `q4dot`/`DotU4F32*` NEON** (DONE): landed `q4dot_arm64.s` with
+      `dotU4F32LowAndSumAsm` and `dotU4F32HighAndSumAsm` kernels using the shift-trick
+      nibble extraction (`low = h - ((h >> 4) << 4)`, `high = ushr(h, #4)`). All parity
+      tests pass (Low, High, fallback, bad inputs); x4 variants deferred to scalar
+      fallback. `HasDotU4F32SIMD=true` on arm64; diffusiongemma Q4 experts now accelerated.
 - [x] **B6 — Cohere BF16 widen -> SIMD** (DONE): the encoder called the *scalar*
       `BF16ToF32SliceInto`, but the runtime already shipped a NEON + worker-parallel
       `BF16WidenToF32` (`bf16WidenToF32Asm`). Rewired `gemmRowsPBf16` to it; verified
