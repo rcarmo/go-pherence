@@ -50,6 +50,17 @@ A 1,590.357-second podcast was run with the current binary in both default and
 The emitted VTT files were also byte-identical (29,207 bytes,
 SHA-256 `0bc600409aca3de54f231bc2030b3125a818695b701b1c360c66bd2859020be7`).
 
+A separate 20-minute excerpt of ATP 722, “Corporate FOMO,” validated the
+multi-speaker case. Default and monitored modes both produced:
+
+- 3 speakers (labels 0, 1, and 2) and 113 diarization turns;
+- 6,310 tokens, 4,347 words, and 118 rendered aligned segments;
+- identical speaker-bearing segment sequences; and
+- exactly equal JSON and byte-identical VTT output.
+
+The VTT was 27,876 bytes with SHA-256
+`c929cd97933bc2439950ec82bddac28bf0a9cfb44ce19a24a79c3d29912e861a`.
+
 This replaces the earlier experimental outer-chunk implementation, which ran
 independent Who calls per chunk and did not preserve speaker identity. The old
 implementation also changed Cohere decoder boundaries and had transcript join
@@ -68,9 +79,10 @@ The modes do the same inference work, so no speed guarantee is expected from
 `-chunked`; its value is telemetry around the native pipeline. Runs occurred at
 different times on a shared host and are not a controlled performance A/B.
 
-Observed process RSS for the monitored long run peaked at 7,096 MiB, with a
-1,703 MiB Who peak before the inter-phase GC. The process reported that this
-exceeded the four-GiB advisory target. The result demonstrates why an RSS limit
+Observed process RSS for the monitored single-speaker long run peaked at
+7,096 MiB, with a 1,703 MiB Who peak before the inter-phase GC. The 20-minute ATP
+run peaked at 7,197 MiB, with a 1,592 MiB Who peak. The process reported that
+both exceeded the four-GiB advisory target. The result demonstrates why an RSS limit
 cannot be achieved by audio chunking alone while the full Cohere checkpoint is
 resident. A smaller/quantized checkpoint and, for hard enforcement, an external
 memory limit are required.
