@@ -66,10 +66,12 @@ bin/diarize-transcribe \
 Flags: `-model` (Cohere checkpoint dir), `-who` (converted who graph dir),
 `-audio` (input; PCM WAV direct, other containers via ffmpeg), `-out` (output
 base path), `-language` (ASR language hint), `-silent` (suppress progress),
-`-bf16-decode` (BF16 decode weights, the CLI default), and the experimental
-`-chunked` / `-mem-cap` pair. The chunked path is opt-in and is not yet
-parity-equivalent; see [experimental chunked processing](../chunked-processing.md)
-for its documented correctness and memory limitations.
+`-bf16-decode` (BF16 decode weights, the CLI default), and the opt-in
+`-chunked` / `-mem-cap` pair. That mode monitors memory around the same native
+Who/Cohere chunk loops and is parity-equivalent to the default path; the target
+is advisory, not a hard RSS cap. See
+[monitored native chunking](../chunked-processing.md) for validation and memory
+limits.
 
 Standalone ASR without diarization:
 

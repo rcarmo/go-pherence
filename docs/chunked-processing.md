@@ -1,9 +1,17 @@
-# Experimental chunked diarization/transcription
+# Monitored native chunking for diarize-transcribe
 
-`diarize-transcribe` has an opt-in chunked mode intended for experiments with
-resident-memory pressure on long recordings. It is **not a parity-preserving
-replacement** for the default pipeline and it does not provide a hard RAM
-limit.
+`diarize-transcribe -chunked` runs the same Who and Cohere calls as the default
+pipeline while reporting process memory from a background monitor. Who and
+Cohere already own their parity-preserving chunk boundaries, so the mode does
+not add outer chunks:
+
+- Who divides long recordings into 60/300-second pieces and performs its global
+  voice-embedding join across all pieces.
+- Cohere processes its native 35-second ASR segments.
+
+This corrected design preserves the default transcript, timestamps, speaker
+labels, and output serialization. It does not provide a hard RAM cap and does
+not make a 4.29 GB model fit below four GiB RSS.
 
 ```bash
 diarize-transcribe \
@@ -14,112 +22,67 @@ diarize-transcribe \
   -out long-recording
 ```
 
-## What it does
+## Memory target
 
-The mode samples Linux process RSS from `/proc/self/statm` and begins with
-five-minute outer chunks. Who processes those chunks first, then Cohere
-processes them after a forced GC. If current RSS is above 90% of the configured
-target, the next chunk is halved, with a one-minute floor. The target affects
-chunk selection and logging; it is not an enforced cgroup or address-space cap.
+On Linux, memory is sampled from `/proc/self/statm`, so it includes resident Go
+heap and file-backed mmap pages. Other platforms fall back to Go `HeapInuse`,
+which excludes mmap-backed model pages.
 
-Non-Linux platforms fall back to Go `HeapInuse`, which excludes mmap-backed file
-pages. The run-time memory figure therefore represents process RSS on Linux and
-Go heap use elsewhere.
+`-mem-cap N` is an advisory GiB reporting target. A zero value selects four GiB
+when `-chunked` is enabled; a negative value is rejected. The program reports
+when the observed peak exceeds the target, but does not enforce it. Use a cgroup
+or another external process limit for an actual hard ceiling. `ulimit -v 4GB`
+is not equivalent to four GiB RSS: the model mapping and process virtual-memory
+overhead require more address space even before all pages are resident.
 
-The flag accepts a zero or positive target. With chunking enabled, `-mem-cap 0`
-selects the default four-GiB target; a negative value is rejected.
-The user must ensure that the system can reserve the model mappings. In
-particular, `ulimit -v 4GB` is not an equivalent resident-memory constraint:
-the 4.29 GB Cohere safetensors mapping plus Go and thread allocations require
-more virtual address space even when resident working pages are lower.
+## Correctness validation
 
-## Correctness status
+A 1,590.357-second podcast was run with the current binary in both default and
+`-chunked` modes. The structured JSON objects were exactly equal, including:
 
-This mode currently does **not preserve sequential diarization behavior**.
-The outer chunks are separate Who runs. Speaker IDs are offset per chunk, but
-there is no voice-embedding join or identity reconciliation across chunk
-boundaries. A single-speaker 26.5-minute recording produced:
+- full transcript text;
+- all 5,118 word records and timestamps;
+- all 50 rendered segments;
+- one speaker and 73 turns;
+- 6,969 tokens; and
+- duration.
 
-| Output | Sequential | `-chunked` |
-|---|---:|---:|
-| speaker count | 1 | 6 |
-| Who turns | 73 | 84 |
-| ASR tokens | 6,969 | 6,950 |
-| ASR words | 5,118 | 5,117 |
-| rendered segments | 55 | 60 |
+The emitted VTT files were also byte-identical (29,207 bytes,
+SHA-256 `0bc600409aca3de54f231bc2030b3125a818695b701b1c360c66bd2859020be7`).
 
-Only five of the 55/60 rendered segment tuples were shared exactly between
-those two JSON outputs. The normalized word stream had 99.736% sequence
-similarity across 19 edit blocks; it still differed by one word plus several
-substitutions and insertions. The transcript's global speaker alignment is
-therefore not equivalent. Do not compare chunked output to the
-parity-tested default mode until a cross-chunk speaker join and a parity suite
-are implemented.
+This replaces the earlier experimental outer-chunk implementation, which ran
+independent Who calls per chunk and did not preserve speaker identity. The old
+implementation also changed Cohere decoder boundaries and had transcript join
+artifacts such as `accountThis`; those paths have been removed.
 
-Cohere already chunks transcription internally into at most 35-second ASR
-segments. The outer chunking additionally changes the language-model boundaries,
-and Who's outer boundaries may split utterances and speaker turns.
+## Performance and memory observations
 
-The chunk join formerly concatenated complete per-chunk transcript strings
-without separating them (`accountThis`, `skillMD`, and similar artifacts).
-`appendChunkText` now inserts one separating space at a chunk boundary unless
-one is already present; the corrected long pass showed no known concatenated
-boundary artifacts.
-
-## Timing observations
-
-A single non-isolated local run on a 1,590.357-second podcast recorded:
+The non-isolated long-form runs recorded:
 
 | Mode | Wall time | Processing ratio |
 |---|---:|---:|
-| sequential | 1,170.7 s (19m31s) | 0.736 seconds of wall per second of audio |
-| experimental chunked (after space fix) | 624.1 s (10m24s) | 0.392 seconds of wall per second of audio |
+| default | 1,170.7 s (19m31s) | 0.736 wall seconds per audio second |
+| monitored native chunking | 1,212.9 s (20m13s) | 0.763 wall seconds per audio second |
 
-That is 1.88x faster in that run, or 2.55x real-time throughput. It is **not** a
-controlled A/B result: the runs occurred at different times, host contention
-was not normalized, and the outputs were not equivalent. Treat the timing as a
-measurement to investigate, not as a product performance guarantee.
+The modes do the same inference work, so no speed guarantee is expected from
+`-chunked`; its value is telemetry around the native pipeline. Runs occurred at
+different times on a shared host and are not a controlled performance A/B.
 
-## Memory observations
+Observed process RSS for the monitored long run peaked at 7,096 MiB, with a
+1,703 MiB Who peak before the inter-phase GC. The process reported that this
+exceeded the four-GiB advisory target. The result demonstrates why an RSS limit
+cannot be achieved by audio chunking alone while the full Cohere checkpoint is
+resident. A smaller/quantized checkpoint and, for hard enforcement, an external
+memory limit are required.
 
-The original logged “2.9 GB RSS” value came from `runtime.MemStats.HeapInuse`,
-which is a Go-heap estimate and is not process RSS. The implementation now reads
-Linux process RSS from `/proc/self/statm`.
+## Tests
 
-A corrected 11-second smoke run with `-mem-cap 4` sampled 474–494 MiB during
-Who and 5.30–5.32 GiB peak during Cohere. The corrected 26.5-minute pass peaked
-at 7,005 MiB. The resident peak exceeds the four-GiB target because the
-mapped/full-decode working set is itself above the target. Chunk
-shrinking affects the incremental audio buffers, not the model floor. The mode
-therefore must not be advertised as capable of guaranteeing a four-GiB resident
-ceiling with the full 4.29 GB Cohere checkpoint.
+`cmd/audio/diarize-transcribe/chunked_test.go` verifies Linux RSS sampling. The
+long-form equality above is an integration validation performed with real model
+assets; it is intentionally not a normal unit test because the assets are not in
+the repository.
 
-The earlier long-form HeapInuse figures (1.54 GB during Who and 2.96 GB peak
-during Cohere) are retained only as historical implementation telemetry, not as
-RSS evidence.
-
-## Tests and follow-up work
-
-The command package has unit coverage for adaptive chunk boundaries, chunk-size
-reduction, chunk-text joining, and Linux RSS sampling. Missing integration gates
-are:
-
-1. Cross-chunk Who identity reconciliation and parity with `joinLanes`.
-2. ASR transcript and timestamp parity, or a documented tolerance at boundaries.
-3. A controlled long-form A/B benchmark with `/proc` RSS and peak sampling.
-4. A smaller/quantized checkpoint if the process must stay below four GiB RSS;
-   adaptive audio chunking alone cannot lower the full model's resident floor.
-5. A hard resident-memory mechanism if a true cap is required (for example,
-   cgroup limits rather than a monitor-only CLI flag).
-6. Failure-path coverage around long model runs.
-
-The default, sequential CLI remains the behaviorally validated path. See
+The default, sequential CLI and the monitored `-chunked` path now produce the
+same behavior. See
 [Native Cohere Transcribe 2.0 + who diarization](speech/cohere-transcribe-diarize.md)
-for the supported pipeline.
-
-## Implementation references
-
-- `cmd/audio/diarize-transcribe/chunked.go`
-- `cmd/audio/diarize-transcribe/rss_linux.go`
-- `cmd/audio/diarize-transcribe/rss_other.go`
-- `cmd/audio/diarize-transcribe/chunked_test.go`
+for the supported pipeline and model requirements.

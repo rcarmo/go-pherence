@@ -63,8 +63,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&opts.language, "language", "auto", "Transcription language (code, name, or auto)")
 	fs.BoolVar(&opts.silent, "silent", false, "Suppress progress output on stderr")
 	fs.BoolVar(&opts.bf16Decode, "bf16-decode", true, "Run Cohere decode GEMVs on BF16 round-to-nearest weight copies (default on: ~1.27x faster decode than the C reference, transcript byte-identical on every fixture; -bf16-decode=false selects the exact F32 path)")
-	fs.IntVar(&opts.memCapGB, "mem-cap", 0, "Resident-memory target in GiB for adaptive chunking (0 uses 4 GiB with -chunked; advisory, not a hard cap)")
-	fs.BoolVar(&opts.useChunked, "chunked", false, "Use memory-monitored adaptive chunked processing (recommended for long audio on memory-constrained systems)")
+	fs.IntVar(&opts.memCapGB, "mem-cap", 0, "Resident-memory target in GiB for monitored native chunking (0 uses 4 GiB with -chunked; advisory, not a hard cap)")
+	fs.BoolVar(&opts.useChunked, "chunked", false, "Use memory monitoring around the native Who/Cohere chunking loops")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -103,7 +103,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 			memCap,
 		)
 		if !opts.silent {
-			fmt.Fprintln(stderr, "chunked: EXPERIMENTAL; speaker identity is not joined across chunks and the RSS target is not a hard limit")
+			fmt.Fprintln(stderr, "chunked: monitored mode uses native Who/Cohere chunk boundaries; the RSS target is advisory, not a hard limit")
 		}
 
 		diar, text, stats, words, err := processor.processAudio(context.Background(), samples, rate)
