@@ -1,6 +1,6 @@
-// chunked.go implements memory-monitored adaptive chunked processing for
-// diarize-transcribe. This allows processing arbitrarily long audio files
-// while keeping resident memory under a configurable cap (default 4GB).
+// chunked.go implements the experimental memory-targeted chunked path for
+// diarize-transcribe. The target affects adaptive chunk sizing; it is not a hard
+// memory limit, and this path does not yet preserve cross-chunk speaker identity.
 package main
 
 import (
@@ -17,19 +17,19 @@ import (
 	"github.com/rcarmo/go-pherence/model/who"
 )
 
-// memoryMonitor continuously tracks RSS and provides signals when memory
-// pressure is high. It uses runtime.ReadMemStats to monitor heap usage.
+// memoryMonitor continuously tracks process RSS on supported platforms and
+// provides a high-water signal when the configured target is nearly exhausted.
 type memoryMonitor struct {
-	capBytes     int64 // Memory cap in bytes
+	capBytes      int64 // Memory cap in bytes
 	checkInterval time.Duration
-	
-	mu          sync.RWMutex
-	currentRSS  int64
-	peakRSS     int64
+
+	mu            sync.RWMutex
+	currentRSS    int64
+	peakRSS       int64
 	highWaterMark bool
-	
-	stopCh      chan struct{}
-	stopped     bool
+
+	stopCh  chan struct{}
+	stopped bool
 }
 
 func newMemoryMonitor(capGB int, checkInterval time.Duration) *memoryMonitor {
@@ -45,7 +45,7 @@ func (m *memoryMonitor) start() {
 	go func() {
 		ticker := time.NewTicker(m.checkInterval)
 		defer ticker.Stop()
-		
+
 		for {
 			select {
 			case <-ticker.C:
@@ -67,14 +67,17 @@ func (m *memoryMonitor) stop() {
 	}
 }
 
-// updateRSS reads current RSS and updates internal state.
+// updateRSS reads current resident memory and updates internal state.
 func (m *memoryMonitor) updateRSS() {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	
-	// Use HeapInuse as a proxy for RSS (more accurate than Sys on some systems)
-	rss := int64(ms.HeapInuse)
-	
+	rss, err := processRSSBytes()
+	if err != nil {
+		// Non-Linux fallback: this still measures Go-managed resident heap,
+		// although it cannot account for mmap-backed model pages.
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		rss = int64(ms.HeapInuse)
+	}
+
 	m.mu.Lock()
 	m.currentRSS = rss
 	if rss > m.peakRSS {
@@ -123,11 +126,10 @@ type chunkedProcessor struct {
 	language   string
 	bf16Decode bool
 	silent     bool
-	
-	memMon     *memoryMonitor
-	chunkSec   int // Current chunk size in seconds (dynamically adjusted)
+
+	memMon      *memoryMonitor
+	chunkSec    int // Current chunk size in seconds (dynamically adjusted)
 	minChunkSec int // Minimum chunk size
-	maxChunkSec int // Maximum chunk size
 }
 
 func newChunkedProcessor(whoDir, modelDir, language string, bf16Decode, silent bool, memCapGB int) *chunkedProcessor {
@@ -140,7 +142,6 @@ func newChunkedProcessor(whoDir, modelDir, language string, bf16Decode, silent b
 		memMon:      newMemoryMonitor(memCapGB, 100*time.Millisecond),
 		chunkSec:    300, // Start with 5-minute chunks
 		minChunkSec: 60,  // Don't go below 1 minute
-		maxChunkSec: 600, // Cap at 10 minutes
 	}
 }
 
@@ -148,46 +149,47 @@ func newChunkedProcessor(whoDir, modelDir, language string, bf16Decode, silent b
 func (cp *chunkedProcessor) processAudio(ctx context.Context, samples []float32, sampleRate int) (*who.Result, string, cohereasrv2.Stats, []word, error) {
 	cp.memMon.start()
 	defer cp.memMon.stop()
-	
+
 	totalSamples := len(samples)
 	totalSec := totalSamples / sampleRate
-	
+
 	if !cp.silent {
-		fmt.Fprintf(os.Stderr, "chunked: processing %d seconds of audio with %dGB memory cap\n", 
+		fmt.Fprintf(os.Stderr, "chunked: processing %d seconds of audio with %d GiB RSS target\n",
 			totalSec, int(cp.memMon.capBytes/(1024*1024*1024)))
 	}
-	
+
 	// Phase 1: Process Who diarization in chunks
 	diarResult, err := cp.processWhoChunked(ctx, samples, sampleRate)
 	if err != nil {
 		return nil, "", cohereasrv2.Stats{}, nil, fmt.Errorf("who chunked: %w", err)
 	}
-	
+
 	if !cp.silent {
-		fmt.Fprintf(os.Stderr, "chunked: who complete, peak RSS %d MB\n", 
+		fmt.Fprintf(os.Stderr, "chunked: who complete, peak memory %d MB\n",
 			cp.memMon.peakRSSBytes()/(1024*1024))
 	}
-	
-	// Force GC and free OS memory before loading Cohere
+
+	// Force GC and free OS memory before loading Cohere.
 	runtime.GC()
 	debug.FreeOSMemory()
-	
+	cp.memMon.updateRSS()
+
 	if !cp.silent {
-		fmt.Fprintf(os.Stderr, "chunked: after GC, RSS %d MB\n", 
+		fmt.Fprintf(os.Stderr, "chunked: after GC, memory %d MB\n",
 			cp.memMon.currentRSSBytes()/(1024*1024))
 	}
-	
+
 	// Phase 2: Process Cohere transcription in chunks
 	text, stats, words, err := cp.processCohereChunked(ctx, samples, sampleRate)
 	if err != nil {
 		return nil, "", cohereasrv2.Stats{}, nil, fmt.Errorf("cohere chunked: %w", err)
 	}
-	
+
 	if !cp.silent {
-		fmt.Fprintf(os.Stderr, "chunked: complete, peak RSS %d MB\n", 
+		fmt.Fprintf(os.Stderr, "chunked: complete, peak memory %d MB\n",
 			cp.memMon.peakRSSBytes()/(1024*1024))
 	}
-	
+
 	return diarResult, text, stats, words, nil
 }
 
@@ -198,43 +200,39 @@ func (cp *chunkedProcessor) processWhoChunked(ctx context.Context, samples []flo
 	if err != nil {
 		return nil, fmt.Errorf("load who: %w", err)
 	}
-	
+
 	totalSamples := len(samples)
-	chunkSamples := cp.chunkSec * sampleRate
-	
+
 	var allTurns []who.Turn
 	speakerOffset := 0
-	
-	for start := 0; start < totalSamples; start += chunkSamples {
-		end := start + chunkSamples
-		if end > totalSamples {
-			end = totalSamples
+
+	for start := 0; start < totalSamples; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		
-		chunk := samples[start:end]
-		chunkDuration := float64(end-start) / float64(sampleRate)
-		
-		if !cp.silent {
-			fmt.Fprintf(os.Stderr, "chunked: who chunk %d-%ds (%.1fs), RSS %d MB\n",
-				start/sampleRate, end/sampleRate, chunkDuration,
-				cp.memMon.currentRSSBytes()/(1024*1024))
-		}
-		
-		// Check memory before processing chunk
 		if cp.memMon.isHighWaterMark() {
-			// Reduce chunk size for next iteration
 			cp.reduceChunkSize()
 			if !cp.silent {
 				fmt.Fprintf(os.Stderr, "chunked: high water mark, reducing chunk to %ds\n", cp.chunkSec)
 			}
 		}
-		
-		// Process this chunk
+
+		end := chunkEnd(start, totalSamples, sampleRate, cp.chunkSec)
+		chunk := samples[start:end]
+		chunkDuration := float64(end-start) / float64(sampleRate)
+
+		if !cp.silent {
+			fmt.Fprintf(os.Stderr, "chunked: who chunk %d-%ds (%.1fs), memory %d MB\n",
+				start/sampleRate, end/sampleRate, chunkDuration,
+				cp.memMon.currentRSSBytes()/(1024*1024))
+		}
+
+		// Process this chunk.
 		result, err := whoModel.Diarize(chunk)
 		if err != nil {
 			return nil, fmt.Errorf("diarize chunk %d-%d: %w", start/sampleRate, end/sampleRate, err)
 		}
-		
+
 		// Adjust turn timestamps to global time and offset speaker IDs
 		for _, turn := range result.Turns {
 			adjustedTurn := turn
@@ -244,18 +242,20 @@ func (cp *chunkedProcessor) processWhoChunked(ctx context.Context, samples []flo
 			allTurns = append(allTurns, adjustedTurn)
 		}
 		speakerOffset += result.SpeakerCount
-		
-		// Free chunk-specific memory
+
+		// Free chunk-specific memory before selecting the next chunk size.
 		runtime.GC()
+		cp.memMon.updateRSS()
+		start = end
 	}
-	
+
 	// Merge results into final output
 	finalResult := &who.Result{
 		Duration:     float64(totalSamples) / float64(sampleRate),
 		SpeakerCount: speakerOffset,
 		Turns:        allTurns,
 	}
-	
+
 	return finalResult, nil
 }
 
@@ -267,42 +267,39 @@ func (cp *chunkedProcessor) processCohereChunked(ctx context.Context, samples []
 		return "", cohereasrv2.Stats{}, nil, fmt.Errorf("load cohere: %w", err)
 	}
 	defer asrModel.Close()
-	
+
 	if cp.bf16Decode {
 		asrModel.EnableBF16Decode()
 	}
-	
+
 	totalSamples := len(samples)
-	chunkSamples := cp.chunkSec * sampleRate
-	
+
 	var allText strings.Builder
 	var allWords []word
 	combinedStats := cohereasrv2.Stats{}
-	
-	for start := 0; start < totalSamples; start += chunkSamples {
-		end := start + chunkSamples
-		if end > totalSamples {
-			end = totalSamples
+
+	for start := 0; start < totalSamples; {
+		if err := ctx.Err(); err != nil {
+			return "", cohereasrv2.Stats{}, nil, err
 		}
-		
-		chunk := samples[start:end]
-		chunkDuration := float64(end-start) / float64(sampleRate)
-		
-		if !cp.silent {
-			fmt.Fprintf(os.Stderr, "chunked: cohere chunk %d-%ds (%.1fs), RSS %d MB\n",
-				start/sampleRate, end/sampleRate, chunkDuration,
-				cp.memMon.currentRSSBytes()/(1024*1024))
-		}
-		
-		// Check memory before processing chunk
 		if cp.memMon.isHighWaterMark() {
 			cp.reduceChunkSize()
 			if !cp.silent {
 				fmt.Fprintf(os.Stderr, "chunked: high water mark, reducing chunk to %ds\n", cp.chunkSec)
 			}
 		}
-		
-		// Process this chunk
+
+		end := chunkEnd(start, totalSamples, sampleRate, cp.chunkSec)
+		chunk := samples[start:end]
+		chunkDuration := float64(end-start) / float64(sampleRate)
+
+		if !cp.silent {
+			fmt.Fprintf(os.Stderr, "chunked: cohere chunk %d-%ds (%.1fs), memory %d MB\n",
+				start/sampleRate, end/sampleRate, chunkDuration,
+				cp.memMon.currentRSSBytes()/(1024*1024))
+		}
+
+		// Process this chunk.
 		var words []word
 		text, stats, err := asrModel.Transcribe(chunk, &cohereasrv2.Options{
 			Language: cp.language,
@@ -316,19 +313,21 @@ func (cp *chunkedProcessor) processCohereChunked(ctx context.Context, samples []
 		if err != nil {
 			return "", cohereasrv2.Stats{}, nil, fmt.Errorf("transcribe chunk %d-%d: %w", start/sampleRate, end/sampleRate, err)
 		}
-		
+
 		allText.WriteString(text)
 		allWords = append(allWords, words...)
-		
+
 		// Accumulate stats
 		combinedStats.AudioSec += stats.AudioSec
 		combinedStats.Tokens += stats.Tokens
 		combinedStats.Segments += stats.Segments
-		
-		// Free chunk-specific memory
+
+		// Free chunk-specific memory before selecting the next chunk size.
 		runtime.GC()
+		cp.memMon.updateRSS()
+		start = end
 	}
-	
+
 	return allText.String(), combinedStats, allWords, nil
 }
 
@@ -341,11 +340,10 @@ func (cp *chunkedProcessor) reduceChunkSize() {
 	cp.chunkSec = newSize
 }
 
-// increaseChunkSize increases the chunk size when memory is plentiful.
-func (cp *chunkedProcessor) increaseChunkSize() {
-	newSize := cp.chunkSec * 2
-	if newSize > cp.maxChunkSec {
-		newSize = cp.maxChunkSec
+func chunkEnd(start, total, sampleRate, chunkSec int) int {
+	end := start + sampleRate*chunkSec
+	if end > total {
+		return total
 	}
-	cp.chunkSec = newSize
+	return end
 }

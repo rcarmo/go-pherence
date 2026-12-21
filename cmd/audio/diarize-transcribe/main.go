@@ -31,15 +31,15 @@ import (
 )
 
 type options struct {
-	whoDir        string
-	modelDir      string
-	audioPath     string
-	out           string
-	language      string
-	silent        bool
-	bf16Decode    bool
-	memCapGB      int // Memory cap in GB (0 = unlimited)
-	useChunked    bool // Use chunked processing mode
+	whoDir     string
+	modelDir   string
+	audioPath  string
+	out        string
+	language   string
+	silent     bool
+	bf16Decode bool
+	memCapGB   int  // Memory cap in GB (0 = unlimited)
+	useChunked bool // Use chunked processing mode
 }
 
 func main() {
@@ -63,7 +63,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&opts.language, "language", "auto", "Transcription language (code, name, or auto)")
 	fs.BoolVar(&opts.silent, "silent", false, "Suppress progress output on stderr")
 	fs.BoolVar(&opts.bf16Decode, "bf16-decode", true, "Run Cohere decode GEMVs on BF16 round-to-nearest weight copies (default on: ~1.27x faster decode than the C reference, transcript byte-identical on every fixture; -bf16-decode=false selects the exact F32 path)")
-	fs.IntVar(&opts.memCapGB, "mem-cap", 0, "Memory cap in GB for chunked processing (0 = unlimited, use with -chunked)")
+	fs.IntVar(&opts.memCapGB, "mem-cap", 0, "Resident-memory target in GiB for adaptive chunking (0 uses 4 GiB with -chunked; advisory, not a hard cap)")
 	fs.BoolVar(&opts.useChunked, "chunked", false, "Use memory-monitored adaptive chunked processing (recommended for long audio on memory-constrained systems)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -74,6 +74,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if opts.whoDir == "" || opts.modelDir == "" || opts.audioPath == "" {
 		return errors.New("-who, -model and -audio are required")
 	}
+	if opts.memCapGB < 0 {
+		return errors.New("-mem-cap must be non-negative")
+	}
 	started := time.Now()
 	samples, rate, err := loadAudio(context.Background(), opts.audioPath)
 	if err != nil {
@@ -81,6 +84,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if rate != cohereasrv2.AudioSampleRate {
 		samples = audio.ResampleSinc(samples, rate, cohereasrv2.AudioSampleRate)
+		rate = cohereasrv2.AudioSampleRate
 	}
 
 	// Use chunked processing if requested or if memory cap is set
@@ -89,7 +93,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		if memCap == 0 {
 			memCap = 4 // Default to 4GB if chunked but no cap specified
 		}
-		
+
 		processor := newChunkedProcessor(
 			opts.whoDir,
 			opts.modelDir,
@@ -98,19 +102,22 @@ func run(args []string, stdout, stderr io.Writer) error {
 			opts.silent,
 			memCap,
 		)
-		
+		if !opts.silent {
+			fmt.Fprintln(stderr, "chunked: EXPERIMENTAL; speaker identity is not joined across chunks and the RSS target is not a hard limit")
+		}
+
 		diar, text, stats, words, err := processor.processAudio(context.Background(), samples, rate)
 		if err != nil {
 			return err
 		}
-		
+
 		if !opts.silent {
 			fmt.Fprintf(stderr, "diarized %d speakers / %d turns\n", diar.SpeakerCount, len(diar.Turns))
 			fmt.Fprintf(stderr, "transcribed %d tokens / %d segments\n", stats.Tokens, stats.Segments)
 		}
-		
+
 		segments := align(words, diar.Turns)
-		
+
 		outBase := opts.out
 		if outBase == "" {
 			outBase = strings.TrimSuffix(opts.audioPath, filepath.Ext(opts.audioPath))

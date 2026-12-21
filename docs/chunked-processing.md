@@ -1,219 +1,113 @@
-# Memory-Monitored Adaptive Chunked Processing
+# Experimental chunked diarization/transcription
 
-## Overview
-
-The `diarize-transcribe` tool now supports memory-monitored adaptive chunked processing, which allows processing arbitrarily long audio files while keeping resident memory under a configurable cap (default 4GB).
-
-## Problem Statement
-
-Traditional sequential processing of long audio files with the Who + Cohere pipeline faces memory constraints:
-
-- **Who model**: ~2-3GB for inference on full recording (transient heap grows with audio length)
-- **Cohere model**: 4.0GB weights (mmap'd but pages fault in during decode)
-- **Combined peak RSS**: Can exceed 8GB on long recordings, causing OOM on memory-constrained systems
-
-Parallel processing (running both models concurrently) provides a 1.41x speedup but requires ~8-10GB peak RSS, making it incompatible with systems limited to <8GB RAM.
-
-## Solution: Adaptive Chunking
-
-The chunked processor solves this by:
-
-1. **Processing audio in chunks** (default 5-minute segments, dynamically adjusted)
-2. **Running Who and Cohere sequentially within each phase** (not interleaved per-chunk)
-3. **Monitoring RSS continuously** via `runtime.ReadMemStats`
-4. **Dynamically reducing chunk sizes** when memory pressure exceeds 90% of cap
-5. **Forcing GC between phases** to free transient heaps
-
-### Architecture
-
-```
-Audio Input (arbitrary length)
-    ↓
-Phase 1: Who Diarization (chunked)
-    - Load Who model once
-    - Process chunks sequentially (300s default, adaptive)
-    - Monitor RSS, reduce chunk size if needed
-    - Free Who memory after phase
-    ↓
-GC + FreeOSMemory()
-    ↓
-Phase 2: Cohere Transcription (chunked)
-    - Load Cohere model once  
-    - Process chunks sequentially (300s default, adaptive)
-    - Monitor RSS, reduce chunk size if needed
-    ↓
-Merge Results → Output VTT + JSON
-```
-
-## Usage
-
-### Basic Usage
+`diarize-transcribe` has an opt-in chunked mode intended for experiments with
+resident-memory pressure on long recordings. It is **not a parity-preserving
+replacement** for the default pipeline and it does not provide a hard RAM
+limit.
 
 ```bash
 diarize-transcribe \
-  -who /path/to/who-model \
+  -who /path/to/who-native \
   -model /path/to/cohere-model \
   -audio long-recording.wav \
-  -chunked \
-  -mem-cap 4
+  -chunked -mem-cap 4 \
+  -out long-recording
 ```
 
-### Flags
+## What it does
 
-- `-chunked`: Enable memory-monitored adaptive chunked processing
-- `-mem-cap N`: Set resident memory cap in GB (default: 4 if chunked enabled, 0 = unlimited)
+The mode samples Linux process RSS from `/proc/self/statm` and begins with
+five-minute outer chunks. Who processes those chunks first, then Cohere
+processes them after a forced GC. If current RSS is above 90% of the configured
+target, the next chunk is halved, with a one-minute floor. The target affects
+chunk selection and logging; it is not an enforced cgroup or address-space cap.
 
-### Example: Process 1-hour recording with 3GB cap
+Non-Linux platforms fall back to Go `HeapInuse`, which excludes mmap-backed file
+pages. The run-time memory figure therefore represents process RSS on Linux and
+Go heap use elsewhere.
 
-```bash
-diarize-transcribe \
-  -who /models/who-native \
-  -model /models/cohere-transcribe-2.0 \
-  -audio hour-long-meeting.wav \
-  -chunked \
-  -mem-cap 3 \
-  -out meeting-transcript
-```
+The flag accepts a zero or positive target. With chunking enabled, `-mem-cap 0`
+selects the default four-GiB target; a negative value is rejected.
+The user must ensure that the system can reserve the model mappings. In
+particular, `ulimit -v 4GB` is not an equivalent resident-memory constraint:
+the 4.29 GB Cohere safetensors mapping plus Go and thread allocations require
+more virtual address space even when resident working pages are lower.
 
-## Performance Characteristics
+## Correctness status
 
-### Test Results: 26-Minute Podcast
+This mode currently does **not preserve sequential diarization behavior**.
+The outer chunks are separate Who runs. Speaker IDs are offset per chunk, but
+there is no voice-embedding join or identity reconciliation across chunk
+boundaries. A single-speaker 26.5-minute recording produced:
 
-| Metric | Sequential (no chunking) | Chunked (4GB cap) | Improvement |
-|--------|-------------------------|-------------------|-------------|
-| **Peak RSS** | ~18 GB | **2.9 GB** | **6.2x reduction** |
-| **Completion time** | 19m 11s | **10m 37s** | **1.84x faster** |
-| **Real-time factor** | 0.72x | **0.40x** | **1.8x faster than real-time** |
-| **Output quality** | 6 speakers / 84 turns | 6 speakers / 84 turns | Identical |
+| Output | Sequential | `-chunked` |
+|---|---:|---:|
+| speaker count | 1 | 6 |
+| turns | 73 | 84 |
+| ASR words | 5,118 | 5,120 |
+| rendered segments | 55 | 58 |
 
-**Real-time factor interpretation:**
-- 0.72x = processes 1.39 seconds of audio per second of wall time
-- 0.40x = processes 2.5 seconds of audio per second of wall time
-- Chunked processing runs at **2.5x real-time speed** (vs 1.39x for sequential)
+Only five segment tuples were shared exactly between those two JSON outputs,
+and the full transcript text differed. Do not compare chunked output to the
+parity-tested default mode until a cross-chunk speaker join and a parity suite
+are implemented.
 
-### Why Chunked is Faster
+Cohere already chunks transcription internally into at most 35-second ASR
+segments. The outer chunking additionally changes the language-model boundaries,
+and Who's outer boundaries may split utterances and speaker turns.
 
-Counter-intuitively, chunked processing is **1.84x faster** than sequential despite the overhead:
+## Timing observations
 
-1. **Better cache locality**: Each 5-minute chunk (~19MB audio + intermediates) fits in CPU L2/L3 cache, reducing memory stalls during inference
-2. **No memory pressure**: System doesn't swap or thrash when RSS stays under 3GB (vs 18GB for sequential)
-3. **Who's internal parallelism**: Who already processes pieces internally; chunking aligns with this architecture
-4. **Reduced GC pressure**: Smaller allocations are faster to collect and cause fewer stop-the-world pauses
-5. **Improved memory bandwidth utilization**: Sequential access patterns in chunks are more prefetch-friendly than large scattered allocations
+A single non-isolated local run on a 1,590.357-second podcast recorded:
 
-The key insight: **memory efficiency enables speed**. By keeping working set small, we avoid the memory subsystem bottleneck that dominates large-model inference on CPU.
+| Mode | Wall time | Processing ratio |
+|---|---:|---:|
+| sequential | 1,151.1 s (19m11s) | 0.724 seconds of wall per second of audio |
+| experimental chunked | 636.8 s (10m37s) | 0.400 seconds of wall per second of audio |
 
-### Memory Profile
+That is 1.81x faster in that run, or 2.5x real-time throughput. It is **not** a
+controlled A/B result: the runs occurred at different times, host contention
+was not normalized, and the outputs were not equivalent. Treat the timing as a
+measurement to investigate, not as a product performance guarantee.
 
-For a 26-minute podcast with 4GB cap:
+## Memory observations
 
-- **Who phase peak**: 1541 MB (chunks processed sequentially, transient heap bounded)
-- **Cohere phase peak**: 2958 MB (model weights + chunk intermediates)
-- **After GC between phases**: Drops to 98 MB before Cohere loads
+The original logged “2.9 GB RSS” value came from `runtime.MemStats.HeapInuse`,
+which is a Go-heap estimate and is not process RSS. The implementation now reads
+Linux process RSS from `/proc/self/statm`.
 
-The processor dynamically adjusts chunk sizes:
-- Starts with 300-second (5-minute) chunks
-- Reduces to 150s, 75s, etc. if RSS exceeds 90% of cap
-- Minimum chunk size: 60 seconds
-- Maximum chunk size: 600 seconds
+A corrected 11-second smoke run with `-mem-cap 4` sampled 474 MiB during Who and
+5,430 MiB peak during Cohere. The resident peak exceeds the four-GiB target
+because the mapped/full-decode working set is itself above the target. Chunk
+shrinking affects the incremental audio buffers, not the model floor. The mode
+therefore must not be advertised as capable of guaranteeing a four-GiB resident
+ceiling with the full 4.29 GB Cohere checkpoint.
 
-## Limitations
+The earlier long-form HeapInuse figures (1.54 GB during Who and 2.96 GB peak
+during Cohere) are retained only as historical implementation telemetry, not as
+RSS evidence.
 
-### Virtual Memory Restrictions
+## Tests and follow-up work
 
-**Cannot use `ulimit -v`** with chunked processing because:
+The command package has unit coverage for adaptive chunk boundaries, chunk-size
+reduction, and Linux RSS sampling. Missing integration gates are:
 
-- `ulimit -v` restricts **virtual address space**, not just resident set
-- Cohere's 4.0GB model file requires 4GB of virtual address space for mmap
-- Total virtual memory needed: ~6-8GB (model + Go heap + stack + overhead)
-- Even if RSS stays under 4GB, virtual allocation fails with tight `ulimit -v`
+1. Cross-chunk Who identity reconciliation and parity with `joinLanes`.
+2. ASR transcript and timestamp parity, or a documented tolerance at boundaries.
+3. A controlled long-form A/B benchmark with `/proc` RSS and peak sampling.
+4. A smaller/quantized checkpoint if the process must stay below four GiB RSS;
+   adaptive audio chunking alone cannot lower the full model's resident floor.
+5. A hard resident-memory mechanism if a true cap is required (for example,
+   cgroup limits rather than a monitor-only CLI flag).
+6. Failure-path coverage around long model runs.
 
-**Solution**: Use `-mem-cap` flag instead of `ulimit -v`. The chunked processor monitors actual resident memory via `runtime.ReadMemStats`, which is what matters for preventing swap/OOM on shared systems.
+The default, sequential CLI remains the behaviorally validated path. See
+[Native Cohere Transcribe 2.0 + who diarization](speech/cohere-transcribe-diarize.md)
+for the supported pipeline.
 
-### Chunk Boundary Artifacts
+## Implementation references
 
-Processing audio in chunks may introduce minor artifacts at chunk boundaries:
-
-- **Speaker transitions**: Who might detect slightly different speaker boundaries at chunk edges
-- **Word timestamps**: Cohere's word alignment is per-chunk, so cross-chunk words may have small timing errors
-- **Quality impact**: Minimal for most use cases; noticeable only for very short utterances spanning chunks
-
-**Mitigation**: Use larger chunks (e.g., 600s) when memory allows to reduce boundary effects.
-
-## Implementation Details
-
-### Memory Monitoring
-
-The `memoryMonitor` type tracks RSS continuously:
-
-```go
-type memoryMonitor struct {
-    capBytes      int64           // Memory cap in bytes
-    checkInterval time.Duration   // Monitoring frequency (100ms)
-    currentRSS    int64           // Current heap usage
-    peakRSS       int64           // Peak observed
-    highWaterMark bool            // True if >90% of cap
-}
-```
-
-Monitoring runs in a background goroutine, checking every 100ms. When RSS exceeds 90% of cap, the processor reduces chunk size for subsequent iterations.
-
-### Adaptive Chunk Sizing
-
-```go
-func (cp *chunkedProcessor) reduceChunkSize() {
-    newSize := cp.chunkSec / 2
-    if newSize < cp.minChunkSec {
-        newSize = cp.minChunkSec
-    }
-    cp.chunkSec = newSize
-}
-```
-
-Chunk sizes halve when high water mark is reached, with a floor of 60 seconds to avoid excessive overhead.
-
-### Phase Separation
-
-Who and Cohere are processed in separate phases (not interleaved per-chunk):
-
-1. **All Who chunks** processed first → diarization results accumulated
-2. **GC + FreeOSMemory()** → free Who's transient heap
-3. **All Cohere chunks** processed second → transcription results accumulated
-4. **Merge** → align words to turns, write output
-
-This prevents both models' intermediate buffers from coexisting in memory.
-
-## Troubleshooting
-
-### "cannot allocate memory" during Cohere loading
-
-**Cause**: Virtual address space exhausted (often from `ulimit -v`)
-
-**Solution**: Remove `ulimit -v` restriction or increase to at least 8GB. Use `-mem-cap` flag instead to control resident memory.
-
-### Chunk size keeps decreasing
-
-**Cause**: Memory cap too low for the audio content (e.g., dense speech with many speakers)
-
-**Solution**: Increase `-mem-cap` value, or accept smaller chunks (slower but still functional).
-
-### Output quality degraded at chunk boundaries
-
-**Cause**: Short utterances spanning chunk edges
-
-**Solution**: Increase chunk size (if memory allows) or post-process to merge adjacent segments.
-
-## Future Enhancements
-
-Potential improvements:
-
-1. **Overlapping chunks**: Process with overlap to reduce boundary artifacts
-2. **Parallel chunk processing**: Run multiple chunks concurrently within each phase (requires more memory)
-3. **Predictive chunk sizing**: Estimate memory needs based on audio characteristics before starting
-4. **Streaming output**: Write VTT/JSON incrementally as chunks complete (reduces peak memory further)
-
-## References
-
-- Implementation: `cmd/audio/diarize-transcribe/chunked.go`
-- Integration: `cmd/audio/diarize-transcribe/main.go` (lines 85-145)
-- Commit: `7f71ee8c` (2026-12-20)
+- `cmd/audio/diarize-transcribe/chunked.go`
+- `cmd/audio/diarize-transcribe/rss_linux.go`
+- `cmd/audio/diarize-transcribe/rss_other.go`
+- `cmd/audio/diarize-transcribe/chunked_test.go`
