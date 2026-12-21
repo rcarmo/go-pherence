@@ -314,7 +314,7 @@ func (cp *chunkedProcessor) processCohereChunked(ctx context.Context, samples []
 			return "", cohereasrv2.Stats{}, nil, fmt.Errorf("transcribe chunk %d-%d: %w", start/sampleRate, end/sampleRate, err)
 		}
 
-		allText.WriteString(text)
+		appendChunkText(&allText, text)
 		allWords = append(allWords, words...)
 
 		// Accumulate stats
@@ -346,4 +346,15 @@ func chunkEnd(start, total, sampleRate, chunkSec int) int {
 		return total
 	}
 	return end
+}
+
+func appendChunkText(out *strings.Builder, chunk string) {
+	if chunk == "" {
+		return
+	}
+	current := out.String()
+	if current != "" && !strings.HasSuffix(current, " ") && !strings.HasPrefix(chunk, " ") {
+		out.WriteByte(' ')
+	}
+	out.WriteString(chunk)
 }

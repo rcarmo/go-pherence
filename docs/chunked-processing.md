@@ -43,12 +43,16 @@ boundaries. A single-speaker 26.5-minute recording produced:
 | Output | Sequential | `-chunked` |
 |---|---:|---:|
 | speaker count | 1 | 6 |
-| turns | 73 | 84 |
-| ASR words | 5,118 | 5,120 |
-| rendered segments | 55 | 58 |
+| Who turns | 73 | 84 |
+| ASR tokens | 6,969 | 6,950 |
+| ASR words | 5,118 | 5,117 |
+| rendered segments | 55 | 60 |
 
-Only five segment tuples were shared exactly between those two JSON outputs,
-and the full transcript text differed. Do not compare chunked output to the
+Only five of the 55/60 rendered segment tuples were shared exactly between
+those two JSON outputs. The normalized word stream had 99.736% sequence
+similarity across 19 edit blocks; it still differed by one word plus several
+substitutions and insertions. The transcript's global speaker alignment is
+therefore not equivalent. Do not compare chunked output to the
 parity-tested default mode until a cross-chunk speaker join and a parity suite
 are implemented.
 
@@ -56,16 +60,22 @@ Cohere already chunks transcription internally into at most 35-second ASR
 segments. The outer chunking additionally changes the language-model boundaries,
 and Who's outer boundaries may split utterances and speaker turns.
 
+The chunk join formerly concatenated complete per-chunk transcript strings
+without separating them (`accountThis`, `skillMD`, and similar artifacts).
+`appendChunkText` now inserts one separating space at a chunk boundary unless
+one is already present; the corrected long pass showed no known concatenated
+boundary artifacts.
+
 ## Timing observations
 
 A single non-isolated local run on a 1,590.357-second podcast recorded:
 
 | Mode | Wall time | Processing ratio |
 |---|---:|---:|
-| sequential | 1,151.1 s (19m11s) | 0.724 seconds of wall per second of audio |
-| experimental chunked | 636.8 s (10m37s) | 0.400 seconds of wall per second of audio |
+| sequential | 1,170.7 s (19m31s) | 0.736 seconds of wall per second of audio |
+| experimental chunked (after space fix) | 624.1 s (10m24s) | 0.392 seconds of wall per second of audio |
 
-That is 1.81x faster in that run, or 2.5x real-time throughput. It is **not** a
+That is 1.88x faster in that run, or 2.55x real-time throughput. It is **not** a
 controlled A/B result: the runs occurred at different times, host contention
 was not normalized, and the outputs were not equivalent. Treat the timing as a
 measurement to investigate, not as a product performance guarantee.
@@ -76,9 +86,10 @@ The original logged “2.9 GB RSS” value came from `runtime.MemStats.HeapInuse
 which is a Go-heap estimate and is not process RSS. The implementation now reads
 Linux process RSS from `/proc/self/statm`.
 
-A corrected 11-second smoke run with `-mem-cap 4` sampled 474 MiB during Who and
-5,430 MiB peak during Cohere. The resident peak exceeds the four-GiB target
-because the mapped/full-decode working set is itself above the target. Chunk
+A corrected 11-second smoke run with `-mem-cap 4` sampled 474–494 MiB during
+Who and 5.30–5.32 GiB peak during Cohere. The corrected 26.5-minute pass peaked
+at 7,005 MiB. The resident peak exceeds the four-GiB target because the
+mapped/full-decode working set is itself above the target. Chunk
 shrinking affects the incremental audio buffers, not the model floor. The mode
 therefore must not be advertised as capable of guaranteeing a four-GiB resident
 ceiling with the full 4.29 GB Cohere checkpoint.
@@ -90,7 +101,8 @@ RSS evidence.
 ## Tests and follow-up work
 
 The command package has unit coverage for adaptive chunk boundaries, chunk-size
-reduction, and Linux RSS sampling. Missing integration gates are:
+reduction, chunk-text joining, and Linux RSS sampling. Missing integration gates
+are:
 
 1. Cross-chunk Who identity reconciliation and parity with `joinLanes`.
 2. ASR transcript and timestamp parity, or a documented tolerance at boundaries.

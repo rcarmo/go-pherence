@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestChunkedProcessorReducesChunkSize(t *testing.T) {
 	p := &chunkedProcessor{chunkSec: 300, minChunkSec: 60}
@@ -28,6 +31,16 @@ func TestChunkEndUsesCurrentChunkSize(t *testing.T) {
 	}
 	if got := chunkEnd(7200000, total, rate, 600); got != total {
 		t.Fatalf("tail end=%d, want %d", got, total)
+	}
+}
+
+func TestAppendChunkTextSeparatesChunks(t *testing.T) {
+	var b strings.Builder
+	appendChunkText(&b, "first")
+	appendChunkText(&b, "second")
+	appendChunkText(&b, " third")
+	if got, want := b.String(), "first second third"; got != want {
+		t.Fatalf("joined text=%q, want %q", got, want)
 	}
 }
 
