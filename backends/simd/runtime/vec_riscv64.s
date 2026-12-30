@@ -155,6 +155,7 @@ to_bf16_done:
 //   vle16.v v0,(a1)              0x0205d007
 //   vzext.vf2 v2,v0              0x4a032157
 //   vsll.vi v2,v2,16             0x96283157
+//   vsetvli zero,a3,e16,mf2,ta,ma 0x0cf6f057
 //   vnsrl.wi v2,v0,16            0xb2083157
 //   vse16.v v2,(a0)              0x02055127
 
@@ -188,6 +189,7 @@ TEXT ·bf16NarrowFromF32Asm(SB), NOSPLIT, $0-48
 bf16_narrow_loop:
 	WORD	$0x0d0676d7           // vsetvli a3,a2,e32,m1,ta,ma
 	WORD	$0x0205e007           // vle32.v v0,(a1)
+	WORD	$0x0cf6f057           // vsetvli zero,a3,e16,mf2,ta,ma
 	WORD	$0xb2083157           // vnsrl.wi v2,v0,16
 	WORD	$0x02055127           // vse16.v v2,(a0)
 	SLLI	$1, X13, X14
@@ -223,6 +225,7 @@ bf16_vec_add_loop:
 	WORD	$0x96283157           // vsll.vi v2,v2,16
 	WORD	$0x96483257           // vsll.vi v4,v4,16
 	WORD	$0x02221357           // vfadd.vv v6,v2,v4
+	WORD	$0x0cf6f057           // vsetvli zero,a3,e16,mf2,ta,ma
 	WORD	$0xb2683457           // vnsrl.wi v8,v6,16
 	WORD	$0x02055427           // vse16.v v8,(a0)
 	SLLI	$1, X13, X15
@@ -305,6 +308,7 @@ bf16_rms_norm_loop:
 	WORD	$0x96483257           // vsll.vi v4,v4,16
 	WORD	$0x92221357           // vfmul.vv v6,v2,v4
 	WORD	$0x92655357           // vfmul.vf v6,v6,fa0
+	WORD	$0x0cf6f057           // vsetvli zero,a3,e16,mf2,ta,ma
 	WORD	$0xb2683457           // vnsrl.wi v8,v6,16
 	WORD	$0x02055427           // vse16.v v8,(a0)
 	SLLI	$1, X13, X14
